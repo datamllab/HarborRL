@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from harborrl.trajectories.native import digest, encode
+from harborrl.profiling import Span, emit_event, scope
 
 from .messages import ProtocolError, convert, sse_events
 
@@ -24,12 +25,18 @@ def _transport_failure(error):
 
 
 class Gateway:
-    def __init__(self, registry, backend, *, model, max_output_tokens=8192):
+    def __init__(self, registry, backend, *, model, max_output_tokens=8192, profiling=None, profile_root=None):
         self.registry, self.backend = registry, backend
         self.model, self.max_output_tokens = model, max_output_tokens
+        self.profiling, self.profile_root = profiling, profile_root
 
     def generate(self, token, payload):
         aid, rid, identity, trial = self.registry.begin(token)
+        with scope(root=self.profile_root, settings=self.profiling, role="gateway", identity=identity,
+                   request_id=rid), Span("rollout.gateway.generate"):
+            return self._generate(aid, rid, identity, trial, payload)
+
+    def _generate(self, aid, rid, identity, trial, payload):
         failure_kind = None
         try:
             converted = convert(payload, model=self.model, max_output_tokens=self.max_output_tokens)
@@ -54,6 +61,10 @@ class Gateway:
             for key in ("client_request", "serving_input", "response"):
                 turn[key + "_digest"] = digest(turn[key])
             self.registry.finish(aid, rid, turn)
+            emit_event("rollout.gateway.turn", attributes={"tool_call_count": sum(
+                block.get("type") == "tool_use" for block in message["content"]),
+                "input_token_count": message["usage"]["input_tokens"],
+                "output_token_count": message["usage"]["output_tokens"]})
             return aid, message
         except BaseException as exc:
             # Deliberately retain failed generation in the seal, even if CLI retries.

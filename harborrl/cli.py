@@ -9,6 +9,10 @@ from pathlib import Path
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "profile":
+        from harborrl.profiling.cli import main as profile_main
+
+        return profile_main(argv[1:])
     if argv and argv[0] == "hello":
         from harborrl.hello import main as hello_main
 

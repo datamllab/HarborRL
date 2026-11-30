@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from harborrl.config import ROOT
 from harborrl.trajectories.native import publish
+from harborrl.profiling import emit_event, profiled, scope
 
 
 def new_run_root(output_root):
@@ -18,6 +19,8 @@ def new_run_root(output_root):
 
 def run_environment(plan, root, catalog_path, prompt_path):
     """Shared run paths for both local and controller-managed training."""
+    with scope(root=root, settings=plan['config'].get('profiling'), role='controller'):
+        emit_event('startup.inputs_ready')
     return {
         **plan["environment"],
         "RUN_ID": root.name, "RUN_NAME": root.name, "RUN_DIR": str(root),
@@ -38,6 +41,7 @@ def run_environment(plan, root, catalog_path, prompt_path):
     }
 
 
+@profiled("startup.materialize")
 def _materialize(plan, root):
     if plan['config']['execution']['backend'] == 'text_math':
         from harborrl.math.config import materialize

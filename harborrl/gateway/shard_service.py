@@ -59,6 +59,7 @@ class ShardServiceConfig:
     expected_tokenizer_digest: str
     expected_template_digest: str
     audited_raw_logprobs: bool
+    profiling: dict = None
 
     @property
     def trace_dir(self):
@@ -99,6 +100,7 @@ class ShardServiceConfig:
             expected_tokenizer_digest=cls._required(env, "HARBORRL_NATIVE_TOKENIZER_DIGEST"),
             expected_template_digest=cls._required(env, "HARBORRL_NATIVE_TEMPLATE_DIGEST"),
             audited_raw_logprobs=env.get("HARBORRL_NATIVE_AUDITED_LOGPROBS") == "1",
+            profiling=json.loads(env.get("HARBORRL_PROFILING", '{"mode":"off"}')),
         )
 
 
@@ -243,6 +245,7 @@ def serve_shard(config, tokenizer, *, backend=None):
         max_context=config.max_context,
         audited_raw_logprobs=config.audited_raw_logprobs)
     gateway = Gateway(registry, resolved, model=profile["model"],
+                      profiling=config.profiling, profile_root=config.run_root,
                       max_output_tokens=config.max_output_tokens)
     token = Path(config.token_file).read_text().strip()
     if not token:

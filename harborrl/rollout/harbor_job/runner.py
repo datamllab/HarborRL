@@ -17,6 +17,8 @@ from pathlib import Path
 from harborrl.math_registry import CLAUDE_CODE_HARNESS, NATIVE_TASK_PROVIDER
 from harborrl.rollout.harbor_job.bindings import environment_timeouts
 from harborrl.trajectories.native import Identity, digest, publish
+from harborrl.profiling import Span, emit_event, flush, scope
+from harborrl.profiling.harbor import TrialTimings
 
 
 def probe():
@@ -34,6 +36,16 @@ def probe():
 
 
 async def execute(request, emit, read_command):
+    profiling = request.get('profiling', {})
+    with scope(root=profiling.get('root'), settings=profiling.get('settings'), role='runner',
+               identity=request['identity']), Span('rollout.runner'):
+        try:
+            return await _execute(request, emit, read_command)
+        finally:
+            flush()
+
+
+async def _execute(request, emit, read_command):
     probe()
     from harbor.models.trial.config import TrialConfig
     from harbor.trial.hooks import TrialEvent
@@ -94,7 +106,11 @@ async def execute(request, emit, read_command):
     if (await read_command()).get("command") != "run":
         raise ValueError("expected run handshake before starting trial")
 
+    timings = TrialTimings()
+
     async def event_hook(event):
+        timings.event(event.event.value)
+        timings.result(getattr(event, 'result', None))
         if sandbox is not None and event.event == TrialEvent.ENVIRONMENT_START:
             # Harbor awaits this public hook before starting its environment timer.
             await trial.agent_environment.reserve_startup()
@@ -139,10 +155,13 @@ async def execute(request, emit, read_command):
         record = {"type": state, "trial_id": trial_id,
                   "result_path": str(trial.paths.result_path), "trial_dir": str(trial.paths.trial_dir),
                   "exception": result.exception_info.exception_type if result.exception_info else None}
+        timings.result(result)
+        emit_event('harbor.capability', attributes={'missing_reason': 'tool_execution_duration_not_exposed_by_harbor_hooks'})
         publish(root / "terminal.json", record)
         emit(record)
     finally:
         monitoring.cancel()
+        timings.close()
         with contextlib.suppress(asyncio.CancelledError):
             await monitoring
         for sig in (signal.SIGINT, signal.SIGTERM):

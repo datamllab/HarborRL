@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 
 from harborrl.rollout.exporters.native import export_group
 from harborrl.rollout.runtime import run_group
+from harborrl.profiling import Span, emit_event, scope
 from harborrl.trajectories.native import (
     canonical_sampling,
     digest,
@@ -192,11 +193,18 @@ class GroupState:
     future: object = None
     task: object = None
     cancel_requested: bool = False
+    queued_monotonic: float = field(default_factory=time.perf_counter)
+    started_at: float = None
+    completed_at: float = None
 
     def summary(self, *, include_result=True):
         payload = {"group_id": self.request["group_id"], "status": self.status,
                    "request_digest": self.request_sha,
                    "created_at": self.created_at}
+        if self.started_at is not None:
+            payload['started_at'] = self.started_at
+        if self.completed_at is not None:
+            payload['completed_at'] = self.completed_at
         if self.error:
             payload["error"] = self.error
         if self.failure_code:
@@ -523,7 +531,9 @@ class RolloutService:
                     created_at = running["created_at"]
                 group = GroupState(request, sha, status=status,
                                    result=record if status == "complete" else None,
-                                   error=record.get("error"), created_at=created_at or 0)
+                                   error=record.get("error"), created_at=created_at or 0,
+                                   started_at=record.get("started_at"),
+                                   completed_at=record.get("completed_at"))
                 if status == "unknown":
                     group.error = "Service restarted before durable group completion; confirm Runner cleanup and use a new run"
                     publish(root / "unknown.json", group.summary(include_result=False))
@@ -581,6 +591,17 @@ class RolloutService:
         return group.summary()
 
     async def _execute(self, state, group):
+        with scope(root=self.run_root, settings=getattr(state.config, 'profiling', None), role='service',
+                   rollout_id=group.request['rollout_id'], group_id=group.request['group_id']), Span('rollout.service_group'):
+            try:
+                return await self._execute_profiled(state, group)
+            finally:
+                if group.completed_at is None:
+                    group.completed_at = time.time()
+                if group.status == 'failed':
+                    emit_event('rollout.service_failure', 'error', attributes={'status': 'failed'})
+
+    async def _execute_profiled(self, state, group):
         # Immutable state records: each transition gets its own file, and
         # publish() refuses to rewrite history.
         group.task = asyncio.current_task()
@@ -591,6 +612,8 @@ class RolloutService:
             if group.cancel_requested:
                 raise asyncio.CancelledError
             group.status = "running"
+            group.started_at = time.time()
+            emit_event('rollout.service_queue', 'end', duration_sec=time.perf_counter() - group.queued_monotonic)
             publish(directory / "running.json", group.summary(include_result=False))
             trajectories = await self.executor(state.config, state.runtime, request)
             export = export_group(
@@ -601,16 +624,21 @@ class RolloutService:
             result = build_group_result(
                 state.run_id, request, trajectories, runtime=state.runtime,
                 export={"path": str(export_path), "sha256": digest(export)})
+            group.completed_at = result['completed_at']
+            result['started_at'] = group.started_at
+            result['created_at'] = group.created_at
             publish(directory / "result.json", result)
             group.result = result
             group.status = "complete"
         except asyncio.CancelledError:
             group.status = "cancelled"
+            group.completed_at = time.time()
             publish(directory / "cancelled.json", group.summary(include_result=False))
             raise
         except Exception as exc:  # noqa: BLE001 — any executor failure is
             # recorded as a failed group instead of killing the service
             group.status = "failed"
+            group.completed_at = time.time()
             group.error = f"{type(exc).__name__}: {exc}"
             from harborrl.rollout.harbor_job.reliability import RetryableRolloutFailure
             group.failure_code = ('retryable_infrastructure' if isinstance(exc, RetryableRolloutFailure)

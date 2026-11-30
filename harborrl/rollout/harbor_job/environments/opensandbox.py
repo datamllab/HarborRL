@@ -97,6 +97,13 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
                          request_timeout_sec=self.cfg['request_timeout_s'], **kwargs)
 
     def record_state(self, state):
+        from harborrl.profiling import emit_event
+        now = time.perf_counter()
+        previous = getattr(self, '_profile_state', None)
+        if previous is not None:
+            emit_event('sandbox.' + previous[0], 'end', duration_sec=now - previous[1])
+        self._profile_state = (state, now)
+        emit_event('sandbox.lifecycle', attributes={'status': state})
         self.record['state'] = state
         self.record['events'].append({'state': state, 'time': time.time()})
         publish(self.evidence / 'sandbox-events' / f'{len(self.record["events"]):04d}.json', self.record)
@@ -112,6 +119,8 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
             'reason': reason, 'runtime_digest': self.record['runtime_digest']})
 
     def record_request(self, record):
+        from harborrl.profiling import emit_event
+        emit_event('sandbox.http', attributes=record)
         self._startup_requests += 1
         publish(self.evidence / 'sandbox-requests' / f'{self._startup_requests:04d}.json', record)
 

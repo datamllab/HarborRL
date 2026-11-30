@@ -14,6 +14,8 @@ from pathlib import Path
 
 from harborrl.math_registry import CLAUDE_CODE_HARNESS
 from harborrl.trajectories.native import assemble, publish, validate_v2
+from harborrl.profiling import Span, profiled
+from harborrl.profiling.events import current
 
 from .collector import collect
 from .reliability import GatewayTransportFailure
@@ -95,6 +97,7 @@ async def reconcile_runner(sandbox, root, runner_python, project, runner_host, e
     return process.returncode == 0 and cleanup_resolved(root)
 
 
+@profiled("rollout.cleanup_reconcile")
 async def settle_reconciliation(*args, propagate_cancel=True):
     task = asyncio.create_task(reconcile_runner(*args))
     cancelled = False
@@ -111,6 +114,7 @@ async def settle_reconciliation(*args, propagate_cancel=True):
     return result
 
 
+@profiled("rollout.attempt")
 async def run_attempt(identity, *, task_path, profile, gateway_url, runner_python,
                       root, registry, reward_profile, timeout=1800, cleanup_timeout=120,
                       max_output_tokens=8192, runner_host=None, sandbox=None):
@@ -142,6 +146,9 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
         req = {"identity": identity.to_dict(), "task_path": str(Path(task_path).resolve()), "profile": profile,
                "gateway_url": gateway_url, "credential": credential, "output": str(root / "runner"),
                "max_output_tokens": max_output_tokens}
+        profile_context = current()
+        if profile_context['root'] and profile_context['settings']['mode'] != 'off':
+            req['profiling'] = {'root': str(profile_context['root']), 'settings': profile_context['settings']}
         if sandbox is not None:
             from harborrl.trajectories.native import digest
             req.update(sandbox=sandbox, runtime_digest=digest(sandbox))
@@ -179,7 +186,8 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
                     raise ValueError("unknown Runner message")
             raise RuntimeError("Runner exited before terminal result")
 
-        terminal = await asyncio.wait_for(lifecycle(), timeout)
+        with Span("rollout.runner_lifecycle"):
+            terminal = await asyncio.wait_for(lifecycle(), timeout)
         registry.close(identity.attempt_id)
         # Do not kill a serving thread: drain safely or leave a blocking cleanup record.
         await asyncio.wait_for(process.wait(), cleanup_timeout)
@@ -205,8 +213,9 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
                 raise RuntimeError(f'native trial failed before session audit: {error_type}; inspect Harbor result and Sandbox lifecycle')
             raise ValueError(f"expected exactly one native Claude session, found {len(sessions)}; auxiliary sessions require review")
         registry.wait_delivered(identity.attempt_id, 30.0)
-        audit = CLAUDE_CODE_HARNESS.adapter.audit_session(
-            sessions[0], registry, identity.attempt_id, cli_version=profile['cli_version'])
+        with Span("rollout.session_audit"):
+            audit = CLAUDE_CODE_HARNESS.adapter.audit_session(
+                sessions[0], registry, identity.attempt_id, cli_version=profile['cli_version'])
         CLAUDE_CODE_HARNESS.adapter.audit_empty_final(
             trial_dir / "agent" / "claude-code.txt", registry, identity.attempt_id, audit)
         turns, seal = registry.seal(identity.attempt_id)

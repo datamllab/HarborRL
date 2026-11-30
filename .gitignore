@@ -43,6 +43,7 @@ docs/agents/*
 !docs/rollout-runtime-lifecycle.md
 !docs/train-inference-consistency.md
 !docs/web-console.md
+!docs/profiling-completeness.md
 practices/**/VALIDATION.md
 practices/**/HISTORICAL_VALIDATION.md
 integration-report-*.md

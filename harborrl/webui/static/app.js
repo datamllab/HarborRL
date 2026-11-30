@@ -785,6 +785,13 @@ async function loadLog() {
   const log = $("#job-log"),
     atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 25;
   const training = state.logSource === "training";
+  const profile = result.profile;
+  const profilePanel = $("#profile-summary");
+  profilePanel.hidden = !profile;
+  if (profile) {
+    const rows = profile.rollouts || [];
+    profilePanel.innerHTML = `<strong>Training profile</strong><p>${Number(profile.event_count || 0)} events · ${Number(profile.dropped_events || 0)} dropped</p><table><thead><tr><th>Rollout</th><th>Status</th><th>Wall time</th><th>Failed stages</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${Number(row.rollout_id)}</td><td>${escapeHtml(row.status)}</td><td>${row.wall_sec == null ? "Running" : Number(row.wall_sec).toFixed(2) + " s"}</td><td>${Number(row.failed_spans)}</td></tr>`).join("")}</tbody></table>`;
+  }
   log.textContent =
     (training ? result.training_text : result.text) ||
     "Waiting for process output...";

@@ -10,6 +10,7 @@ from harborrl.rollout.harbor_job.reliability import (
     RetryableRolloutFailure,
 )
 from harborrl.trajectories.native import digest, publish, read_json
+from harborrl.profiling import emit_event, profiled
 
 ACTIVE_GENERATION = contextvars.ContextVar('harborrl_rollout_generation', default=None)
 
@@ -77,6 +78,7 @@ class GenerationJournal:
             publish(self.root / 'rerun-budget' / f'{used:04d}.json',
                     {'rollout_id': rollout_id, 'generation': generation})
 
+    @profiled("rollout.generations")
     async def execute(self, rollout_id, inputs, policy_version, run, *, discard=None, validate=None):
         fixed = {'rollout_id': rollout_id, 'inputs': inputs, 'policy_version': policy_version,
                  'policy': self.policy.__dict__}
@@ -98,6 +100,7 @@ class GenerationJournal:
                        'max_failed_groups': self.policy.max_failed_groups_per_rollout}
             publish(directory / 'reserved.json', context)
             token = ACTIVE_GENERATION.set(context)
+            emit_event('rollout.generation_reserved', attributes={'generation': generation})
             try:
                 result = await run(generation)
                 if digest(fixed) != fingerprint or digest(read_json(batch_root / 'inputs.json')) != fingerprint:

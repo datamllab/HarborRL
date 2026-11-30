@@ -27,6 +27,8 @@ from harborrl.rollout.runtime import (
     task_entry,
 )
 from harborrl.trajectories.native import canonical_sampling
+from harborrl.profiling import Span, emit_event, profiled
+from harborrl.profiling.inference import attach_sample
 
 
 def sampling_params(args):
@@ -439,6 +441,11 @@ def to_slime_samples(batch, ir_groups=None, *, sample_factory=None):
                     },
                 ))
                 index += 1
+                ir = by_id.get(unit.trajectory_id)
+                if ir:
+                    turns = ir.get("policy_turns", ir.get("turns", []))
+                    if span.turn_index < len(turns):
+                        attach_sample(group_samples[-1], turns[span.turn_index].get("profile_metrics"))
         output.append(group_samples)
     if any(sample.metadata.get("native_ir") is None for group in output for sample in group):
         raise ValueError("Slime turn samples require native IR metadata")
@@ -454,6 +461,7 @@ def collect_metrics(batch, *, policy_version=None):
     metrics = {
         "native_group_count": float(len(batch.groups)),
         "native_trajectory_count": float(len(rewards)),
+        "native_response_tokens": float(sum(unit.token_count for group in batch.groups for unit in group.trajectories)),
         "native_turn_count": float(sum(
             len(unit.turns) for group in batch.groups for unit in group.trajectories
         )),
@@ -467,6 +475,7 @@ def collect_metrics(batch, *, policy_version=None):
     return metrics
 
 
+@profiled("rollout.total")
 def generate_rollout(
     args,
     rollout_id,
@@ -488,7 +497,8 @@ def generate_rollout(
         raise ValueError("native rollout requires a positive rollout batch size")
     if type(expected_size) is not int or expected_size < 2:
         raise ValueError("native rollout requires a complete group size")
-    groups = [list(group) for group in data_source.get_samples(batch_size)]
+    with Span("rollout.data_fetch"):
+        groups = [list(group) for group in data_source.get_samples(batch_size)]
     if len(groups) != batch_size:
         raise ValueError("native rollout batch is incomplete")
     if any(len(group) != expected_size for group in groups):
@@ -536,14 +546,15 @@ def generate_rollout(
 
                 return await journal.execute(rollout_id, inputs, version, run,
                                              discard=discard, validate=validate)
-    ir_groups = run_embedded(runner(args, groups, None))
-    policy_version = lock_policy_version(args)
-    assert_locked_policy_versions(ir_groups, policy_version)
-    batch = export_training_batch(
-        ir_groups,
-        group_size=expected_size,
-        rollout_id_base=rollout_id * batch_size,
-    )
+    with Span("rollout.generation"):
+        ir_groups = run_embedded(runner(args, groups, None))
+    with Span("rollout.policy_lock"):
+        policy_version = lock_policy_version(args)
+        assert_locked_policy_versions(ir_groups, policy_version)
+    with Span("rollout.export"):
+        batch = export_training_batch(
+            ir_groups, group_size=expected_size, rollout_id_base=rollout_id * batch_size)
+    emit_event("rollout.metrics", attributes=collect_metrics(batch, policy_version=policy_version))
     if output_factory is None:
         from slime.rollout.base_types import RolloutFnTrainOutput
         output_factory = RolloutFnTrainOutput

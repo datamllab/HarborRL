@@ -5,6 +5,7 @@ from pathlib import Path
 
 from harborrl.config import ROOT
 from harborrl.consistency.config import DEFAULTS as CONSISTENCY_DEFAULTS
+from harborrl.profiling.config import DEFAULTS as PROFILING_DEFAULTS
 from harborrl.deployment.schema import destination, embedded_local
 
 PRESETS = (
@@ -41,6 +42,7 @@ def defaults(preset, output_directory):
     service = preset != "embedded-local"
     sandbox = preset == "service-sandbox-local-runner"
     training = {
+        "profiling": deepcopy(PROFILING_DEFAULTS),
         "consistency": deepcopy(CONSISTENCY_DEFAULTS),
         "schema_version": 2,
         "execution": {"backend": "harbor_job"}, "tasks": {"catalog": None},

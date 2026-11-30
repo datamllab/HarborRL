@@ -49,10 +49,16 @@ def main():
     if args.update_weight_mode != "full" or args.update_weight_transport != "nccl":
         raise ValueError("Consistency v1 requires full tensor/NCCL weight synchronization")
     settings = environment()
+    from harborrl.profiling.config import environment as profile_environment
+    if profile_environment()['mode'] != 'off':
+        from harborrl.platform.profile_train import configure
+        configure(args)
     rollout_env = {key: value for key, value in os.environ.items()
                    if key.startswith('HARBORRL_') or key in ('RUN_DIR', 'RUN_ID', 'MODEL_TAG', 'MODEL_ARGS_FILE',
                                                            'ROLLOUT_MAX_RESPONSE_LEN', 'ROLLOUT_MAX_CONTEXT_LEN', 'PYTHONPATH')}
     if not ray.is_initialized():
+        if 'TENSORBOARD_DIR' in os.environ:
+            rollout_env['TENSORBOARD_DIR'] = os.environ['TENSORBOARD_DIR']
         ray.init(runtime_env={'env_vars': rollout_env})
     args.get_mismatch_metrics = True
     args.custom_tis_function_path = "harborrl.consistency.slime.identity_tis"
@@ -60,6 +66,14 @@ def main():
     args.train_env_vars.update({"HARBORRL_CONSISTENCY": json.dumps(settings), "RUN_DIR": os.environ["RUN_DIR"],
         "HARBORRL_NATIVE_TOKENIZER_DIGEST": os.environ["HARBORRL_NATIVE_TOKENIZER_DIGEST"],
         "HARBORRL_NATIVE_TEMPLATE_DIGEST": os.environ["HARBORRL_NATIVE_TEMPLATE_DIGEST"]})
+    if profile_environment()["mode"] != "off":
+        from harborrl.backends.slime_v032.profile_actor import ProfileActorMixin
+        from harborrl.platform.profile_train import train
+
+        class ProfiledConsistencyActor(ProfileActorMixin, ConsistencyActor):
+            pass
+
+        return train(args, actor_cls=ProfiledConsistencyActor, checked=True)
     spec = importlib.util.spec_from_file_location("harborrl_upstream_train", Path(os.environ["SLIME_DIR"]) / "train.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

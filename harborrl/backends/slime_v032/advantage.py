@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from harborrl.trajectories.native import finite
+from harborrl.profiling import profiled
 
 
 def _sequence_length(value):
@@ -23,6 +24,7 @@ def _response_values(prototype, value):
     return [float(value)] * len(prototype)
 
 
+@profiled("training.advantage")
 def compute_advantages_and_returns(args, rollout_data):
     """Expand the converter's centered trajectory advantage to response tokens.
 

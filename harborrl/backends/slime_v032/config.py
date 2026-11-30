@@ -3,6 +3,8 @@ import json
 import os
 import sys
 
+from harborrl.profiling.config import launch_environment
+
 CONFIG_ENV = {
     "HF_CKPT": ("model", "checkpoint"),
     "REF_LOAD": ("model", "reference"),
@@ -74,6 +76,7 @@ def launch_plan(config):
     except (ValueError, json.JSONDecodeError) as exc:
         raise ValueError('invalid HARBORRL_NATIVE_TASK_WORKER_OVERRIDES') from exc
     environment = {
+        **launch_environment(config),
         **{name: c[section][field] for name, (section, field) in CONFIG_ENV.items()},
         'DATASET': selection.task.id, 'ALGO': selection.algorithm.id,
         'HARNESS_OPTION': f"native-{selection.harness.id.replace('_', '-')}",
@@ -114,6 +117,8 @@ def launch_plan(config):
 def field_usage():
     """Account for every schema-2 field, including non-environment consumers."""
     usage = {}
+    from harborrl.profiling.config import DEFAULTS as PROFILING_DEFAULTS
+    usage.update({f'profiling.{key}': ['environment:HARBORRL_PROFILING'] for key in PROFILING_DEFAULTS})
     from harborrl.consistency.config import DEFAULTS
     usage.update({f'consistency.{key}': ['environment:HARBORRL_CONSISTENCY'] for key in DEFAULTS})
     for name, (section, field) in CONFIG_ENV.items():

@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from harborrl.export.native import export_training_batch
 from harborrl.trajectories.native import Identity, finite, read_json, require_ready
+from harborrl.profiling import profiled
 
 STANDARD_FIELDS = (
     "tokens",
@@ -85,6 +86,7 @@ def training_batch_from_samples(args, samples):
     return batch, turn_samples
 
 
+@profiled("rollout.convert")
 def convert_samples_to_train_data(args, samples):
     """Slime ``--custom-convert-samples-to-train-data-path`` hook."""
     batch, turn_samples = training_batch_from_samples(args, samples)

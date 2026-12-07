@@ -166,6 +166,8 @@ def hub_attempt_request(group_request, slot, *, serving_endpoint, hf_ckpt,
         batch_id = 'batch'
     return {
         # slot identity — also the hub's idempotency key part
+        "profiling": {"root": os.environ.get("RUN_DIR"),
+                      "settings": json.loads(os.environ.get("HARBORRL_PROFILING", '{"mode":"off"}'))},
         "rollout_id": group_request["rollout_id"],
         "group_id": group_request["group_id"],
         "group_index": group_request.get("group_index"),

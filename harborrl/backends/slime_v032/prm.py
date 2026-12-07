@@ -6,6 +6,7 @@ import os
 
 from harborrl.math import prm
 from harborrl.trajectories.native import digest, finite
+from harborrl.profiling import profiled
 
 
 def reward_payload(unit, group, sample_index):
@@ -22,6 +23,7 @@ def reward_payload(unit, group, sample_index):
     }
 
 
+@profiled("training.advantage")
 def compute_advantages_and_returns(args, rollout_data):
     import torch
 

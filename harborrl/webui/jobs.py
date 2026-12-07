@@ -177,8 +177,19 @@ class Jobs:
                 stream.seek(max(0, size - 65536))
                 tail = stream.read(65536).decode("utf-8", errors="replace")
             result = {"job": dict(record), "text": tail, "bytes": size, "truncated": size > 65536,
-                      "training_text": "", "training_log_path": None, "training_truncated": False}
+                      "training_text": "", "training_log_path": None, "training_truncated": False,
+                      "profile": None}
             output = Path(record["output_root"])
+            profiles = sorted(output.glob('training/*/profile/index.json'))
+            if profiles:
+                profile = profiles[-1]
+                if profile.resolve().is_relative_to(output.resolve()):
+                    try:
+                        result['profile'] = json.loads(profile.read_text(encoding='utf-8'))
+                        rows = result['profile'].get('rollouts', [])
+                        result['profile']['rollouts'] = rows[-100:]
+                    except (OSError, ValueError):
+                        pass
             candidates = sorted(output.glob("training/*/train-stdout.log"))
             if candidates:
                 training_log = candidates[-1]

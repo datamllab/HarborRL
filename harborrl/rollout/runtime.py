@@ -8,6 +8,9 @@ pipeline enforced them.
 """
 from __future__ import annotations
 
+from harborrl.profiling import profiled
+from harborrl.profiling.events import admission as profile_admission
+
 import asyncio
 import atexit
 import logging
@@ -187,8 +190,12 @@ class RolloutRuntimeConfig:
     reliability_policy: dict = None
     infra_budget: dict = None
     generation_policy: dict = None
+    profiling: dict = None
 
     def __post_init__(self):
+        if self.profiling is not None:
+            from harborrl.profiling.config import validate as validate_profiling
+            validate_profiling(self.profiling)
         if self.sampling_seed is not None and (
                 type(self.sampling_seed) is not int or not 0 <= self.sampling_seed < 2**31):
             raise ValueError('sampling_seed must be null or an integer in 0..2147483647')
@@ -360,6 +367,7 @@ class RolloutRuntimeConfig:
             reliability_policy=reliability_policy,
             infra_budget=infra_budget,
             generation_policy=generation_policy,
+            profiling=json.loads(env.get('HARBORRL_PROFILING', '{"mode":"off"}')),
         )
 
     @staticmethod
@@ -413,6 +421,7 @@ class RolloutRuntimeConfig:
         """Render the environment mapping this config was built from."""
         return {
             "RUN_ID": self.run_id, "RUN_DIR": self.run_root,
+            "HARBORRL_PROFILING": json.dumps(self.profiling or {"mode": "off"}),
             "HARBORRL_NATIVE_CATALOG": self.catalog_path,
             "HARBORRL_NATIVE_PROFILE": self.profile_path,
             "HARBORRL_NATIVE_GATEWAY_HOST": self.gateway_host,
@@ -487,6 +496,7 @@ def _shard_service_environment(config, name):
     return {
         "RUN_ID": config.run_id,
         "RUN_DIR": str(config.run_root),
+        "HARBORRL_PROFILING": json.dumps(config.profiling or {"mode": "off"}),
         "HARBORRL_SHARD_NAME": name,
         "HARBORRL_SHARD_GATEWAY_HOST": "0.0.0.0",
         "HARBORRL_SHARD_GATEWAY_PORT": "0",
@@ -760,6 +770,8 @@ class RolloutRuntime:
                 continue
             registry = TraceRegistry(trace_dir)
             gateway = Gateway(registry, self.backend, model=self.profile["model"],
+                              **({'profiling': config.profiling, 'profile_root': config.run_root}
+                                 if config.profiling and config.profiling.get('mode') != 'off' else {}),
                               max_output_tokens=config.max_output_tokens)
             # Each attempt holds at most one policy generation plus occasional
             # count_tokens calls; double the scheduler budget with a floor of 4.
@@ -1013,6 +1025,8 @@ class RolloutRuntime:
         trace_dir = self.run_root / "native-traces" / f"shard-{name}"
         registry = TraceRegistry(trace_dir)
         gateway = Gateway(registry, self.backend, model=self.profile["model"],
+                          **({'profiling': self.config.profiling, 'profile_root': self.config.run_root}
+                             if self.config.profiling and self.config.profiling.get('mode') != 'off' else {}),
                           max_output_tokens=self.config.max_output_tokens)
         # The OS owns exclusivity: an ephemeral bind cannot collide with a
         # sibling run's port allocation, and the advertised URL carries the
@@ -1258,6 +1272,7 @@ def _failure_stage(root, *, sandbox, lifecycle=None, startup=None):
     return 'execute'
 
 
+@profiled("rollout.slot")
 async def run_slot(config, runtime_, group_index, slot, rollout_id, entry,
                    sampling_digest, policy_version):
     """Compatibility entry point for executing an individual group slot."""
@@ -1288,6 +1303,7 @@ def route_shard(config, shards, *, runner_host, slot, attempt_index):
     return shards[(slot + attempt_index) % len(shards)]
 
 
+@profiled("rollout.slot_attempts")
 async def _run_slot(config, runtime_, slots, slot, entry, reward_profile):
     """Execute one slot with the group's shared identity and retry bookkeeping."""
     workers = config.workers
@@ -1335,7 +1351,7 @@ async def _run_slot(config, runtime_, slots, slot, entry, reward_profile):
             from harborrl.rollout.harbor_job.sandbox_config import task_binding
             admission = runtime_.sandbox_admission.lease(task_binding(config.sandbox, entry['path']), root)
         try:
-            async with admission, runtime_.semaphore:
+            async with profile_admission(admission, runtime_.semaphore):
                 if ledger is not None:
                     ledger.event(identity.attempt_id, 'executing', stage='execute',
                                  decision='start-attempt')
@@ -1407,7 +1423,9 @@ async def _run_slot(config, runtime_, slots, slot, entry, reward_profile):
             if ledger is not None and kind == 'task-invalid':
                 raise ValueError('protocol or task lock invalid; infrastructure retry forbidden') from exc
             if attempt_index + 1 < slots.max_attempts and ledger is not None:
-                await asyncio.sleep(ledger.policy.delay(attempt_index))
+                from harborrl.profiling import Span
+                with Span("rollout.retry_backoff"):
+                    await asyncio.sleep(ledger.policy.delay(attempt_index))
             continue
         if ledger is not None:
             lifecycle, _ = _sandbox_evidence(root) if config.sandbox else ({}, {})
@@ -1443,6 +1461,7 @@ async def cancel_and_wait(tasks, result):
             continue
 
 
+@profiled("rollout.group")
 async def run_group(config, runtime_, *, entry, group_index, rollout_id,
                     sampling_digest, policy_version, group_size=None):
     """Execute one complete group and return per-slot IRs in slot order."""

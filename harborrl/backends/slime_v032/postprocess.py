@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+from harborrl.profiling import profiled
 
 REQUIRED_FIELDS = (
     "tokens",
@@ -112,6 +113,7 @@ def _validate_rollout_data(args, rollout_id, rollout_data):
             )
 
 
+@profiled("training.postprocess")
 def rollout_data_postprocess(args, rollout_id, rollout_data):
     from harborrl.consistency.config import environment
     if environment()["mode"] == "off":

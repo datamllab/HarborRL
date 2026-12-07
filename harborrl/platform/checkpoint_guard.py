@@ -68,6 +68,12 @@ def complete_checkpoints(root, hf_template=None):
 
 
 def prune(root, keep, *, hf_template=None, journal=None):
+    from harborrl.profiling import Span
+    with Span('checkpoint.retention'):
+        return _prune(root, keep, hf_template=hf_template, journal=journal)
+
+
+def _prune(root, keep, *, hf_template=None, journal=None):
     if type(keep) is not int or keep < 1:
         raise ValueError('keep must be a positive integer')
     root = Path(root).resolve()

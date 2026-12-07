@@ -20,7 +20,7 @@ public_documents = {
     "configs/harbor_hub/public_compatibility_summary_zh.md",
     "docs/agents/environment-check.md", "docs/configuration-wizard.md",
     "docs/deployment.md", "docs/math-distill.md", "docs/sandbox-rollout.md",
-    "docs/rollout-runtime-lifecycle.md",
+    "docs/rollout-runtime-lifecycle.md", "docs/profiling-completeness.md",
     "docs/train-inference-consistency.md", "docs/web-console.md",
     "practices/h_cluster/README.md", "harborrl/webui/static/lucide-LICENSE.txt",
 }

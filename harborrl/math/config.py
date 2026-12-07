@@ -13,16 +13,18 @@ from harborrl.config.native import FIELDS
 from harborrl.consistency.config import validate as validate_consistency
 from harborrl.math.data import load_tasks
 from harborrl.trajectories.native import finite
+from harborrl.profiling.config import launch_environment, override as override_profiling, validate as validate_profiling
 
 MATH_FIELDS = {key: FIELDS[key] for key in (
     'execution', 'model', 'training', 'sampling', 'deployment', 'output')}
-MATH_FIELDS = {**MATH_FIELDS, 'tasks': {'path'}, 'consistency': FIELDS['consistency']}
+MATH_FIELDS = {**MATH_FIELDS, 'tasks': {'path'}, 'consistency': FIELDS['consistency'], 'profiling': FIELDS['profiling']}
 
 
 def load_config(config, path, overrides=None, task_ids=None):
     if task_ids is not None:
         raise ValueError('text_math uses the locked train split, not Harbor task selectors')
     config['consistency'] = validate_consistency(config.get('consistency'))
+    config['profiling'] = validate_profiling(config.get('profiling'))
     if not isinstance(config.get('training'), dict):
         raise TypeError('training must be a mapping')
     config['training'].setdefault('backend_contract', BACKEND_CONTRACT)
@@ -49,11 +51,15 @@ def load_config(config, path, overrides=None, task_ids=None):
             raise ValueError(f'{section} requires exactly {sorted(keys)}')
     for override in overrides or ():
         key, sep, value = override.partition('=')
+        if sep and key.startswith('profiling.'):
+            override_profiling(config, key, yaml.safe_load(value))
+            continue
         section, _, field = key.partition('.')
         if not sep or field not in fields.get(section, ()):
             raise ValueError(f'unknown text_math override: {key}')
         config[section][field] = yaml.safe_load(value)
     config['consistency'] = validate_consistency(config['consistency'])
+    config['profiling'] = validate_profiling(config['profiling'])
     algorithm = config['algorithm']['name']
     if algorithm not in ('grpo', 'opd', 'dapo'):
         raise ValueError('text_math algorithm.name must be grpo, opd or dapo')
@@ -133,6 +139,7 @@ def launch_plan(config):
         if section in config and field in config[section]
     }
     environment.update({
+        **launch_environment(config),
         'TRAIN_PYTHON': sys.executable,
         'HARBORRL_EXECUTION_BACKEND': 'text_math',
         'HARBORRL_MATH_ALGORITHM': config['algorithm']['name'],

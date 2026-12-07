@@ -3,8 +3,10 @@ import hashlib
 from pathlib import Path
 
 from harborrl.trajectories.native import publish, read_json
+from harborrl.profiling import profiled
 
 
+@profiled("rollout.reward_audit")
 def collect(identity, trial_id, result_path, verifier_dir, profile, *, evidence_kind="harbor",
             termination_evidence=None):
     if profile.digest != identity.reward_digest:

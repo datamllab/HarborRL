@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from harborrl.algorithms.opd import weighted_sampled_opd_loss
 from harborrl.export.validate import token_weight
+from harborrl.profiling import profiled
 
 
+@profiled("training.advantage")
 def compute_advantages_and_returns(args, rollout_data):
     import torch
 

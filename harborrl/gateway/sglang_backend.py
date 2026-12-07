@@ -8,6 +8,10 @@ import json
 from pathlib import Path
 from urllib import request
 
+from harborrl.profiling import Span, profiled
+from harborrl.profiling.events import current
+from harborrl.profiling.inference import request_metrics
+
 from harborrl.trajectories.native import digest, finite, publish
 
 from .messages import ProtocolError
@@ -29,6 +33,7 @@ class SGLangBackend:
         self.rejected_root = Path(rejected_root) if rejected_root is not None else None
         self.opener = request.build_opener(request.ProxyHandler({}))
 
+    @profiled("inference.tokenize")
     def prepare(self, converted):
         ids = self.model_adapter.render_chat(self.tokenizer, converted)
         if len(ids) + converted["sampling"]["max_new_tokens"] > self.max_context:
@@ -81,10 +86,15 @@ class SGLangBackend:
                    "return_logprob": True, "stream": False}
         req = request.Request(self.endpoint + "/generate", data=json.dumps(payload).encode(),
                               headers={"Content-Type": "application/json"})
-        with self.opener.open(req, timeout=self.timeout) as response:
-            output = json.load(response)
+        with Span("inference.request") as timing:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                output = json.load(response)
         try:
-            return self.decode(output, payload, converted, identity, response_id)
+            result = self.decode(output, payload, converted, identity, response_id)
+            if current()['settings']['mode'] != 'off':
+                result['profile_metrics'] = request_metrics(output.get('meta_info', {}), timing.duration,
+                                                            len(ids), len(result.get('output_ids', [])))
+            return result
         except (ValueError, TypeError, KeyError) as exc:
             if self.rejected_root is not None:
                 # Keep rejected generations outside the trainable trace. Never
@@ -101,6 +111,7 @@ class SGLangBackend:
                     raise ValueError('rejected generation evidence could not be persisted') from storage_error
             raise
 
+    @profiled("inference.decode_validate")
     def decode(self, output, payload, converted, identity, response_id):
         meta = output.get("meta_info", {})
         if str(meta.get("weight_version", "")) != identity.policy_version:

@@ -209,7 +209,9 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 TRAIN_PYTHON="${TRAIN_PYTHON:-python3}"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 ENTRY=("${SLIME_DIR}/train.py")
-if [[ "${HARBORRL_CONSISTENCY_MODE:-off}" != "off" ]]; then
+if [[ "${HARBORRL_PROFILING_MODE:-off}" != "off" ]]; then
+  ENTRY=(-m harborrl.platform.profile_train)
+elif [[ "${HARBORRL_CONSISTENCY_MODE:-off}" != "off" ]]; then
   ENTRY=(-m harborrl.consistency.train)
 elif [[ -n "${HARBORRL_HUB_ENV_FILE:-}" || -n "${HARBORRL_HUB_URL:-}" ]]; then
   ENTRY=(-m harborrl.platform.hub_train)

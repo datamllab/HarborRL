@@ -8,8 +8,12 @@ import yaml
 
 from harborrl.consistency.config import DEFAULTS as CONSISTENCY_DEFAULTS
 from harborrl.consistency.config import validate as validate_consistency
+from harborrl.profiling.config import DEFAULTS as PROFILING_DEFAULTS
+from harborrl.profiling.config import override as override_profiling
+from harborrl.profiling.config import validate as validate_profiling
 
 FIELDS = {
+    'profiling': set(PROFILING_DEFAULTS),
     'consistency': set(CONSISTENCY_DEFAULTS),
     'execution': {'backend'}, 'tasks': {'catalog'}, 'harness': {'name', 'profile'},
     'harbor': {'python', 'version', 'workers', 'runner_transport', 'environment'},
@@ -21,7 +25,7 @@ FIELDS = {
     'deployment': {'layout', 'num_gpus', 'actor_gpus', 'rollout_gpus', 'actor_tensor_parallel_size', 'rollout_gpus_per_engine'},
     'output': {'root'},
 }
-OPTIONAL = {'harbor': {'runner_transport', 'environment'},
+OPTIONAL = {'profiling': set(PROFILING_DEFAULTS), 'harbor': {'runner_transport', 'environment'},
             'training': {'seed', 'export_hf', 'resume', 'max_tokens_per_gpu', 'max_ckpt_keep'}}
 
 
@@ -48,6 +52,9 @@ def load_config(path, overrides=None, task_ids=None):
     validate(config, path)
     for override in overrides or ():
         key, separator, value = override.partition('=')
+        if separator and key.startswith('profiling.'):
+            override_profiling(config, key, yaml.safe_load(value))
+            continue
         section_name, _, field = key.partition('.')
         section = config.get(section_name)
         if (not separator or field not in FIELDS.get(section_name, ())
@@ -72,6 +79,7 @@ def validate(config, path):
     if not isinstance(config, dict):
         raise TypeError('configuration must be a mapping')
     config['consistency'] = validate_consistency(config.get('consistency'))
+    config['profiling'] = validate_profiling(config.get('profiling'))
     if set(config) != set(FIELDS) | {'schema_version'} or type(config['schema_version']) is not int or config['schema_version'] != 2:
         raise ValueError('native schema requires exactly the documented schema 2 sections')
     if not isinstance(config['training'], dict):

@@ -27,6 +27,8 @@ from harborrl.math import prm as prm_api
 from harborrl.math import teacher as teacher_api
 from harborrl.math.data import verify
 from harborrl.trajectories.native import digest, finite, publish
+from harborrl.profiling import Span, emit_event, profiled, scope
+from harborrl.profiling.inference import attach_sample, request_metrics
 
 
 def _request(url, payload=None):
@@ -46,6 +48,7 @@ def _pool(endpoint):
     return states, next(iter(versions))
 
 
+@profiled("rollout.export")
 def build_batch(args, samples):
     """Rebuild neutral groups from exact serving evidence, never Harbor IR."""
     from collections import defaultdict
@@ -143,6 +146,7 @@ def build_batch(args, samples):
     return batch
 
 
+@profiled("rollout.generation")
 async def _generate(args, rollout_id, groups):
     from slime.utils.processing_utils import load_tokenizer
     tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
@@ -163,7 +167,9 @@ async def _generate(args, rollout_id, groups):
     semaphore = asyncio.Semaphore(max(1, args.sglang_server_concurrency))
 
     async def one(sample, group_key, group_rollout_id):
-        async with semaphore:
+        with Span("rollout.queue"):
+            await semaphore.acquire()
+        try:
             task = sample.metadata['math_task']
             if task['split'] != 'train' or digest(task) != sample.metadata['task_digest']:
                 raise ValueError('math generation requires an unchanged train task')
@@ -176,7 +182,8 @@ async def _generate(args, rollout_id, groups):
                                            'skip_special_tokens': True, 'no_stop_trim': True}}
             if os.environ.get('HARBORRL_MATH_SEED'):
                 payload['sampling_params']['sampling_seed'] = (args.rollout_seed + sample.index) % 2**31
-            raw = await asyncio.to_thread(_request, endpoint + '/generate', payload)
+            with scope(group_id=group_key), Span("inference.request") as timing:
+                raw = await asyncio.to_thread(_request, endpoint + '/generate', payload)
             meta = raw['meta_info']
             if str(meta.get('weight_version', '')) != version:
                 raise ValueError('math generation served a stale or missing policy version')
@@ -185,6 +192,7 @@ async def _generate(args, rollout_id, groups):
                                or type(row[1]) is not int or row[1] < 0 for row in rows):
                 raise ValueError('math generation requires exact token logprobs')
             response_ids = [row[1] for row in rows]
+            attach_sample(sample, request_metrics(meta, timing.duration, len(prompt), len(response_ids)))
             text = tokenizer.decode(response_ids, skip_special_tokens=True)
             if text != raw['text']:
                 raise ValueError('math serving text differs from output tokens')
@@ -199,7 +207,8 @@ async def _generate(args, rollout_id, groups):
             sample.rollout_id = group_rollout_id
             sample.status = sample.Status.TRUNCATED if finish == 'length' else sample.Status.COMPLETED
             sample.weight_versions = [version]
-            result = verify(text, task['reference'], task['verifier'])
+            with Span("rollout.verify"):
+                result = verify(text, task['reference'], task['verifier'])
             sample.reward = {'score': result['reward']}
             evidence = {'tokens': sample.tokens, 'response': text, 'response_length': len(response_ids),
                         'logprobs': sample.rollout_log_probs, 'policy_version': version,
@@ -214,14 +223,18 @@ async def _generate(args, rollout_id, groups):
                                              args.rollout_max_response_len, settings)
                 sample.reward = {'score': evidence['dapo']['reward']}
             if teacher is not None:
-                scores = await asyncio.to_thread(teacher_api.score_response, teacher, prompt, response_ids)
+                with Span("rollout.teacher_score"):
+                    scores = await asyncio.to_thread(teacher_api.score_response, teacher, prompt, response_ids)
                 sample.teacher_log_probs = scores['logprobs']
                 evidence['teacher'] = scores
             if process is not None:
-                scores = await asyncio.to_thread(prm_api.score_response, process, task['prompt'], response_ids, tokenizer)
+                with Span("rollout.prm_score"):
+                    scores = await asyncio.to_thread(prm_api.score_response, process, task['prompt'], response_ids, tokenizer)
                 evidence['process_reward'] = scores
                 sample.reward = {'score': scores['token_returns'][0]}
             return sample
+        finally:
+            semaphore.release()
 
     pending = []
     for group_index, group in enumerate(groups):
@@ -247,6 +260,7 @@ async def _generate(args, rollout_id, groups):
     return samples
 
 
+@profiled("rollout.total")
 def generate_rollout(args, rollout_id, data_source, evaluation=False):
     from slime.rollout.base_types import RolloutFnTrainOutput
     if evaluation:
@@ -261,7 +275,8 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False):
     limit = settings['max_refill_batches'] if settings is not None else 1
     for attempt in range(limit):
         remaining = args.rollout_batch_size - len(samples) // args.n_samples_per_prompt
-        groups = [list(group) for group in data_source.get_samples(remaining)]
+        with Span("rollout.data_fetch"):
+            groups = [list(group) for group in data_source.get_samples(remaining)]
         if len(groups) != remaining or any(len(group) != args.n_samples_per_prompt for group in groups):
             raise ValueError('incomplete math rollout batch')
         generated = asyncio.run(_generate(args, rollout_id, groups))
@@ -289,6 +304,8 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False):
                 selection['accepted'].append(key)
                 samples.extend(group)
         selection['generation_batches'] = attempt + 1
+        emit_event("rollout.refill", attributes={"generated_batches": attempt + 1,
+                   "accepted_groups": len(selection['accepted']), "rejected_groups": len(selection['rejected'])})
         complete = len(samples) == args.rollout_batch_size * args.n_samples_per_prompt
         selection['status'] = 'complete' if complete else 'sampling'
         publish(root / f'sampling-selection-{attempt:03d}.json', selection)
@@ -326,9 +343,11 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False):
                        dapo_overlong_penalty_sum=math.fsum(penalties),
                        dapo_truncated_responses=float(sum(sample.metadata['math_evidence']['truncated']
                                                          for sample in samples)))
+    emit_event("rollout.metrics", attributes=metrics)
     return RolloutFnTrainOutput(samples=samples, metrics=metrics)
 
 
+@profiled("rollout.convert")
 def convert_samples_to_train_data(args, samples):
     samples = [item for sample in samples for item in (sample if isinstance(sample, (list, tuple)) else [sample])]
     batch = build_batch(args, samples)

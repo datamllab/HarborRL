@@ -73,6 +73,13 @@ class RolloutExecutor:
         self.log = log
 
     def execute(self, group_request):
+        from harborrl.profiling import Span, scope
+        profiling = group_request.get('profiling', {})
+        with scope(root=profiling.get('root'), settings=profiling.get('settings'), role='hub_worker',
+                   rollout_id=group_request.get('rollout_id')), Span('rollout.hub_attempt'):
+            return self._execute(group_request)
+
+    def _execute(self, group_request):
         """Execute one attempt request; returns a result dict for the hub."""
         import asyncio
 
@@ -140,6 +147,8 @@ class RolloutExecutor:
 
         max_output_tokens = group_request.get('max_output_tokens', 8192)
         gateway = Gateway(registry, backend, model=self.profile.get('model', 'policy'),
+                          profiling=group_request.get('profiling', {}).get('settings'),
+                          profile_root=group_request.get('profiling', {}).get('root'),
                           max_output_tokens=max_output_tokens)
         server = make_server(gateway, host='0.0.0.0', port=0)
         port = server.server_address[1]

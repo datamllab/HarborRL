@@ -22,6 +22,7 @@
 
 ## News
 
+- **2026-12-07** 新增[持续 profiling 能力](docs/profiling-completeness.md)：训练与 rollout 全链路结构化事件、实时 per-rollout 汇总、资源采样，以及可选的 PyTorch/SGLang trace 与内存快照，可通过训练配置直接开启。
 - **2026-11-24** 打通 [Hub 训练闭环](docs/deployment.md#hub-training-with-remote-workers)，支持远程 Docker 与 OpenSandbox worker、轨迹完整性校验，并通过真实 GPU 训练链路验证。
 - **2026-11-24** 完善 [rollout 异常恢复与资源清理](docs/sandbox-rollout.md)，新增 checkpoint 空间检查、保留策略及恢复后续训支持。
 - **2026-11-12** 更新[在线文档](https://datamllab.github.io/HarborRL/)，涵盖安装、配置、训练与部署指南、教程及 API 参考。

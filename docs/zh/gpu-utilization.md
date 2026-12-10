@@ -2,7 +2,7 @@
 
 [English](../gpu-utilization.md) · [中文手册](README.md)
 
-先选一个 rollout 并查看其[性能事件记录](profiling-completeness.md)。调整并发前，先找出驱动端耗时最长的阶段。请求在队列中、等待工具或等待验证时都可能仍处于处理中。判断 GPU 活动需要设备侧观测。
+先选一个 rollout 并查看其[性能事件记录](profiling-completeness.md)。调整并发前，先找出驱动端耗时最长的阶段。轨迹在等待工具、验证或环境时仍然活跃，此时可能没有在途的推理请求。请求在途只指后端调用尚未完成，可以包含排队或传输，并不代表 GPU kernel 正在执行。判断 GPU 活动需要设备侧观测。
 
 ## 沿时间线定位等待
 

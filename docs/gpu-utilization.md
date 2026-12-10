@@ -2,7 +2,7 @@
 
 [简体中文](zh/gpu-utilization.md) · [Guide index](README.md)
 
-Start with one rollout and its [profiling journal](profiling-completeness.md). Identify the longest driver stage before tuning concurrency. A request can remain in flight while queued, waiting for tools or awaiting verification. Only a device observation can attribute GPU activity.
+Start with one rollout and its [profiling journal](profiling-completeness.md). Identify the longest driver stage before tuning concurrency. The trajectory stays active while it waits for tools, verification or the environment, and at that moment there may be no inference request in flight. An in-flight request only means the backend call has not completed; it can include queuing or transport, and does not mean a GPU kernel is executing. Only a device observation can attribute GPU activity.
 
 ## Follow the wait
 

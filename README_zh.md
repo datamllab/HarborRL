@@ -22,17 +22,17 @@
 
 ## News
 
-- **2026-12-10** 原生训练和 rollout 的[阶段追踪](docs/zh/profiling-completeness.md)可结合[引擎调度与按进程 GPU 采样](docs/zh/gpu-utilization.md)定位等待。原生 Claude rollout 仅记录 token 用量，金额留空，不代表免费。
+- **2026-12-10** 原生训练和 rollout 的[阶段追踪](docs/zh/profiling-completeness.md)可结合[引擎调度与按进程 GPU 采样](docs/zh/profiling-completeness.md#gpu-waits)定位等待。原生 Claude rollout 仅记录 token 用量，金额留空，不代表免费。
 - **2026-12-07** 新增[持续 profiling 能力](docs/zh/profiling-completeness.md)：训练与 rollout 全链路结构化事件、实时 per-rollout 汇总、资源采样，以及可选的 PyTorch/SGLang trace 与内存快照，可通过训练配置直接开启。
 - **2026-11-24** 打通 [Hub 训练闭环](docs/zh/deployment.md#hub-training-with-remote-workers)，支持远程 Docker 与 OpenSandbox worker、轨迹完整性校验。
-- **2026-11-24** 完善 [rollout 异常恢复与资源清理](docs/zh/sandbox-rollout.md)，新增 checkpoint 空间检查、保留策略及恢复后续训支持。
+- **2026-11-24** 完善 [rollout 异常恢复与资源清理](docs/zh/sandbox-rollout.md#runtime-recovery)，新增 checkpoint 空间检查、保留策略及恢复后续训支持。
 - **2026-11-12** 更新[在线文档](https://datamllab.github.io/HarborRL/)，涵盖安装、配置、训练与部署指南、教程及 API 参考。
 - **2026-11-12** 新增网关弹性扩展：静态路由、弹性自动扩容（多机优先）与自动缩容。
 - **2026-11-12** 新增 Hub 部署模式：适配单向网络集群，节点经 HTTP 拉取任务，无需跨机 SSH。
 - **2026-11-12** 统一接入多种算法，共用 Slime 训练流程。
 - **2026-11-12** 优化配置向导、Web 控制台与 Sandbox 执行的审计清理。
-- **2026-10-26** 新增[离线配置向导](docs/zh/configuration-wizard.md)和[本地 Web 控制台](docs/zh/web-console.md)，支持配置、校验、dry-run、训练启动和日志查看。
-- **2026-10-26** 新增 [controller/GPU 部署配置](docs/zh/deployment.md)、可选的 [OpenSandbox 执行能力](docs/zh/sandbox-rollout.md)，以及按需启用的[训练与推理一致性检查](docs/zh/train-inference-consistency.md)。
+- **2026-10-26** 新增[离线配置向导](docs/zh/deployment.md#configuration-wizard)和[本地 Web 控制台](docs/zh/deployment.md#web-console)，支持配置、校验、dry-run、训练启动和日志查看。
+- **2026-10-26** 新增 [controller/GPU 部署配置](docs/zh/deployment.md)、可选的 [OpenSandbox 执行能力](docs/zh/sandbox-rollout.md)，以及按需启用的[训练与推理一致性检查](docs/zh/profiling-completeness.md#logprob-consistency)。
 - **2026-10-12** 📣📣📣 HarborRL released
 
 ## 项目介绍
@@ -128,12 +128,12 @@ uv run harborrl web
 
 ## AI 辅助配置
 
-使用 `harborrl options` 离线浏览能力，`harborrl init` 交互式或答案文件配置，`harborrl web` 打开本地控制台。完整工作流（含 AI 代理部署）见[配置指南](docs/zh/configuration-wizard.md)。
+使用 `harborrl options` 离线浏览能力，`harborrl init` 交互式或答案文件配置，`harborrl web` 打开本地控制台。完整工作流（含 AI 代理部署）见[配置指南](docs/zh/deployment.md#configuration-wizard)。
 
 
 ## 任务配置
 
-训练使用单个 YAML 文件。可参照[原生训练配置示例](examples/native/train_qwen_native.yaml)，并按[配置向导](docs/zh/configuration-wizard.md)准备任务目录与摘要。
+训练使用单个 YAML 文件。可参照[原生训练配置示例](examples/native/train_qwen_native.yaml)，并按[配置向导](docs/zh/deployment.md#configuration-wizard)准备任务目录与摘要。
 
 
 ## License

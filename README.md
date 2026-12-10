@@ -22,17 +22,17 @@
 
 ## News
 
-- **2026-12-10** Use [stage traces](docs/profiling-completeness.md) with [engine scheduling and per-process GPU samples](docs/profiling-completeness.md#gpu-waits) to locate waits in native training and rollout. Native Claude rollout tracks token usage only. Cost is unset and usage may incur charges.
+- **2026-12-10** Added detailed profiling to pinpoint wait times. Native Claude rollouts skip cost recording to avoid pricing lookup timeouts.
 - **2026-12-07** Added [continuous profiling](docs/profiling-completeness.md) for training and rollout: structured event streams, live per-rollout summaries, resource sampling, and optional PyTorch/SGLang traces and memory snapshots, configurable per training config.
 - **2026-11-24** Enabled [Hub training](docs/deployment.md#hub-training-with-remote-workers) with Docker and OpenSandbox workers.
-- **2026-11-24** Improved [rollout recovery and cleanup](docs/sandbox-rollout.md#runtime-recovery), with checkpoint retention and resume support.
+- **2026-11-24** Improved [rollout recovery and cleanup](docs/sandbox-rollout.md), with checkpoint retention and resume support.
 - **2026-11-12** Updated the [documentation](https://datamllab.github.io/HarborRL/) with installation, configuration, training and deployment guides, tutorials, and API references.
 - **2026-11-12** Added elastic gateway scaling with static routing, remote-first auto-growth and automatic retirement.
 - **2026-11-12** Added Hub deployment mode for one-way-firewall clusters: nodes pull tasks over HTTP, no cross-machine SSH required.
-- **2026-11-12** Unified multiple training algorithms on the shared Slime pipeline.
+- **2026-11-12** Unified multiple training algorithms on the shared Slime pipeline, validated on mathematical reasoning tasks.
 - **2026-11-12** Improved the configuration wizard, web console and sandbox rollout with audited cleanup.
-- **2026-10-26** Added an [offline configuration wizard](docs/deployment.md#configuration-wizard) and a [local Web console](docs/deployment.md#web-console) for configuration, validation, dry-runs, training launch, and logs.
-- **2026-10-26** Added [controller/GPU deployment configuration](docs/deployment.md), optional [OpenSandbox execution](docs/sandbox-rollout.md), and opt-in [train/inference consistency checks](docs/profiling-completeness.md#logprob-consistency).
+- **2026-10-26** Added an [offline configuration wizard](docs/configuration-wizard.md) and a [local Web console](docs/web-console.md) for configuration, validation, dry-runs, training launch, and logs.
+- **2026-10-26** Added [controller/GPU deployment configuration](docs/deployment.md), optional [OpenSandbox execution](docs/sandbox-rollout.md), and opt-in [train/inference consistency checks](docs/train-inference-consistency.md).
 - **2026-10-12** 📣📣📣 HarborRL released
 
 ## About

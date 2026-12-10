@@ -18,6 +18,7 @@ TRAINING_FIELDS = {
     "profiling.trace": ("object", "Selected rollout IDs and pytorch/sglang trace switches"),
     "profiling.memory": ("object", "Snapshot rollout IDs and torch/memray recorder"),
     "profiling.resource_sampler": ("object", "Host/GPU sampling interval_sec; zero disables sampling"),
+    "profiling.engine_sampler": ("object", "Scheduler queue sampling interval_sec; zero disables sampling"),
     "consistency.mode": ("string", "off, audit or enforce"),
     "consistency.max_abs_delta": ("number_or_null", "Explicit deployment maximum token log-probability delta"),
     "consistency.max_mean_abs_delta": ("number_or_null", "Explicit deployment mean token delta"),

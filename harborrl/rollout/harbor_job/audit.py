@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from harborrl.profiling.harbor import native_tool_result
 from harborrl.trajectories.native import digest, read_json
 
 _CONTINUATION = ('Output token limit hit. Resume directly — no apology, no recap of what you were doing. '
@@ -137,6 +138,7 @@ def audit_session(path, registry, attempt_id, *, cli_version=None):
         if event.get('type') == 'user':
             content = event.get('message', {}).get('content')
             if isinstance(content, list):
+                native_tool_result(event, content, attempt_id)
                 tool_results.extend(block for block in content
                                     if isinstance(block, dict) and block.get('type') == 'tool_result')
         if event.get("type") != "assistant":

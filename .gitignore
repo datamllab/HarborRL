@@ -44,6 +44,7 @@ docs/agents/*
 !docs/train-inference-consistency.md
 !docs/web-console.md
 !docs/profiling-completeness.md
+!docs/gpu-utilization.md
 practices/**/VALIDATION.md
 practices/**/HISTORICAL_VALIDATION.md
 integration-report-*.md

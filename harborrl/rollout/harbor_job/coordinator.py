@@ -9,16 +9,50 @@ import json
 import os
 import secrets
 import shlex
+import threading
+import weakref
 from dataclasses import replace
 from pathlib import Path
 
 from harborrl.math_registry import CLAUDE_CODE_HARNESS
-from harborrl.trajectories.native import assemble, publish, validate_v2
-from harborrl.profiling import Span, profiled
+from harborrl.trajectories.native import Identity, assemble, digest, publish, read_json, validate_v2
+from harborrl.profiling import Span, emit_event, profiled
 from harborrl.profiling.events import current
 
 from .collector import collect
 from .reliability import GatewayTransportFailure
+
+
+# Local gateway workers deliver synchronously. Remote shards use the same
+# run directory as trace and reconciliation evidence, with one file per response.
+_active_groups = weakref.WeakValueDictionary()
+_group_lock = threading.RLock()
+
+
+def rejection_inbox(run_root, identity):
+    return Path(run_root) / 'group-rejections' / identity.group_key / digest(identity.to_dict())
+
+
+def notify_rejection(identity, response_id, reason_code, run_root):
+    notice = {'identity': identity.to_dict(), 'response_id': response_id, 'reason_code': reason_code}
+    with _group_lock:
+        group = _active_groups.get(identity)
+        if group is not None:
+            group.receive_rejection(identity, notice)
+    if run_root:
+        publish(rejection_inbox(run_root, identity) / (digest(response_id) + '.json'), notice)
+
+
+async def observe_remote_rejection(run_root, identity, group):
+    # Delivery is independent of the Runner's stdout and terminal deadline.
+    inbox = rejection_inbox(run_root, identity)
+    while True:
+        for path in inbox.glob('*.json'):
+            notice = read_json(path)
+            if notice.get('identity') == identity.to_dict():
+                group.receive_rejection(identity, notice)
+                return
+        await asyncio.sleep(0.25)
 
 
 class GroupSlots:
@@ -43,7 +77,23 @@ class GroupSlots:
         current = original if not previous else replace(original, attempt_id=secrets.token_hex(16), trajectory_id=secrets.token_hex(16))
         previous.append({"identity": current.to_dict(), "status": "running",
                          "parent_attempt_id": previous[-1]["identity"]["attempt_id"] if previous else None})
+        with _group_lock:
+            _active_groups[current] = self
         return current
+
+    def receive_rejection(self, identity, notice):
+        with _group_lock:
+            history = self.history[identity.slot_id]
+            if (_active_groups.get(identity) is self and history[-1]['identity'] == notice['identity']
+                    and 'rejection' not in history[-1]):
+                history[-1]['rejection'] = notice
+                emit_event('rollout.group.rejection_received', attributes={'error_type': notice['reason_code']})
+
+    def rejection_reason(self, identity):
+        with _group_lock:
+            if _active_groups.get(identity) is self:
+                return self.history[identity.slot_id][-1].get('rejection', {}).get('reason_code')
+        return None
 
     def finish(self, slot, ir=None, *, error=None):
         from harborrl.trajectories.native import require_ready
@@ -51,6 +101,8 @@ class GroupSlots:
         if not history or history[-1]["status"] != "running":
             raise ValueError("no active attempt")
         if ir is not None:
+            if 'rejection' in history[-1]:
+                raise ValueError('Gateway rejected generation: ' + history[-1]['rejection']['reason_code'])
             require_ready(ir)
             if ir["identity"] != history[-1]["identity"]:
                 raise ValueError("result is not from the active attempt")
@@ -60,6 +112,8 @@ class GroupSlots:
             if not error:
                 raise ValueError("failed attempt requires a reason")
             history[-1].update(status="invalid", error=error)
+        with _group_lock:
+            _active_groups.pop(Identity(**history[-1]['identity']), None)
 
     def export(self):
         from harborrl.rollout.exporters.native import export_group
@@ -78,6 +132,7 @@ def runner_command(runner_python, project, runner_host=None, *,
             "-o", "StrictHostKeyChecking=accept-new", runner_host, remote]
 
 
+@profiled("harbor.cleanup.deletion_confirmation")
 async def reconcile_runner(sandbox, root, runner_python, project, runner_host, env):
     """A fresh host-side observer, outside the terminated runner and its SDK."""
     from .reconcile import cleanup_resolved
@@ -139,9 +194,12 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
             else "Runner process did not start"
         publish(root / "launch-failed.json", {"identity": identity.to_dict(), "reason": reason})
         raise
+    with _group_lock:
+        group = _active_groups.get(identity)
     registered, trial_id, lifecycle_timeout = False, None, False
     reconciliation_started = False
     messages = []
+    remote_notice = None
     try:
         req = {"identity": identity.to_dict(), "task_path": str(Path(task_path).resolve()), "profile": profile,
                "gateway_url": gateway_url, "credential": credential, "output": str(root / "runner"),
@@ -163,7 +221,7 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
         await process.stdin.drain()
 
         async def lifecycle():
-            nonlocal registered, trial_id
+            nonlocal registered, trial_id, remote_notice
             while line := await process.stdout.readline():
                 event = json.loads(line)
                 messages.append(event)
@@ -173,6 +231,10 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
                     trial_id = event["trial_id"]
                     registry.register(identity, trial_id, credential=credential)
                     registered = True
+                    from harborrl.rollout.remote_shard import RemoteRegistry
+                    if group is not None and isinstance(registry, RemoteRegistry):
+                        remote_notice = asyncio.create_task(observe_remote_rejection(
+                            root.parents[2], identity, group))
                     process.stdin.write(b'{"command":"run"}\n')
                     await process.stdin.drain()
                 elif event["type"] == "event":
@@ -196,6 +258,9 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
             if not await settle_reconciliation(sandbox, root, runner_python, project, runner_host, env):
                 publish(root / 'cleanup-required.json', {'identity': identity.to_dict(), 'reason': 'Sandbox deletion unconfirmed'})
                 raise RuntimeError('independent sandbox deletion unconfirmed')
+        reason = group.rejection_reason(identity) if group is not None else None
+        if reason:
+            raise ValueError('Gateway rejected generation: ' + reason)
         if registry.has_nontransport_failure(identity.attempt_id):
             raise ValueError('Gateway recorded a non-transport generation failure; retry forbidden')
         if process.returncode != 0 or terminal["type"] != "terminal":
@@ -235,12 +300,14 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
         return ir
     except BaseException as exc:
         lifecycle_timeout = isinstance(exc, (asyncio.TimeoutError, asyncio.CancelledError))
+        reason = group.rejection_reason(identity) if group is not None else None
+        details = {'reason_code': reason} if reason else {}
         if (registered and not isinstance(exc, (ValueError, asyncio.CancelledError))
-                and registry.has_nontransport_failure(identity.attempt_id)):
+                and (reason or registry.has_nontransport_failure(identity.attempt_id))):
             publish(root / "failure.json", {"identity": identity.to_dict(),
-                    "error_type": "ValueError", "cause_type": type(exc).__name__})
+                    "error_type": "ValueError", "cause_type": type(exc).__name__, **details})
             raise ValueError('Gateway recorded a non-transport generation failure; retry forbidden') from exc
-        publish(root / "failure.json", {"identity": identity.to_dict(), "error_type": type(exc).__name__})
+        publish(root / "failure.json", {"identity": identity.to_dict(), "error_type": type(exc).__name__, **details})
         raise
     finally:
         if registered:
@@ -294,5 +361,8 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
                 registry.seal(identity.attempt_id)
             except ValueError:
                 publish(root / "trace-unsealed.json", {"identity": identity.to_dict(), "reason": "in-flight response or conflicting seal"})
+        if remote_notice is not None:
+            remote_notice.cancel()
+            await asyncio.gather(remote_notice, return_exceptions=True)
         stderr.close()
         publish(root / "runner-events.json", messages)

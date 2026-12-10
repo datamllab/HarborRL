@@ -20,19 +20,23 @@ from uuid import uuid4
 
 from .config import environment, validate
 
-SCHEMA = "harborrl-profile-event-v1"
+SCHEMA = "harborrl-profile-event-v2"
+READABLE_SCHEMAS = {SCHEMA, "harborrl-profile-event-v1"}
 _CONTEXT = contextvars.ContextVar("harborrl_profile_context", default={})
 _WRITERS = {}
 _LOCK = threading.RLock()
 _IDENTITY_KEYS = {"run_id", "rollout_id", "generation", "batch_id", "group_id", "slot_id",
                   "attempt_id", "trajectory_id", "request_id", "response_id", "policy_version", "step_id"}
-_TEXT_KEYS = {"status", "error_type", "missing_reason", "event", "capability", "artifact", "clock"}
+_TEXT_KEYS = {"status", "error_type", "missing_reason", "event", "capability", "artifact", "clock", "reason", "unit"}
 
 
 def safe_attributes(values):
     result = {}
     for key, value in (values or {}).items():
         if not isinstance(key, str):
+            continue
+        if key in ("input_sha256_16", "output_sha256_16") and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{16}", value):
+            result[key] = value
             continue
         if any(word in key.lower() for word in ("credential", "password", "secret", "prompt", "response_text", "url")):
             continue
@@ -57,6 +61,11 @@ class EventWriter:
         self.failed = False
         self.closed = False
         self.thread = threading.Thread(target=self._write, name="harborrl-profile-writer", daemon=True)
+        before = time.perf_counter()
+        utc = time.time()
+        after = time.perf_counter()
+        self.clock_mapping = {"anchor_monotonic_sec": (before + after) / 2, "local_unix_sec": utc,
+                              "read_uncertainty_sec": (after - before) / 2, "clock": "host_realtime"}
         self.thread.start()
 
     def submit(self, event):
@@ -85,6 +94,9 @@ class EventWriter:
                         stream.flush()
                         item.set()
                     else:
+                        if self.clock_mapping:
+                            item["clock_mapping"] = self.clock_mapping
+                            self.clock_mapping = None
                         item["writer_dropped_events"] = self.dropped
                         stream.write(json.dumps(item, allow_nan=False, separators=(",", ":")) + "\n")
         except Exception as exc:

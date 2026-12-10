@@ -28,7 +28,7 @@ from harborrl.math import teacher as teacher_api
 from harborrl.math.data import verify
 from harborrl.trajectories.native import digest, finite, publish
 from harborrl.profiling import Span, emit_event, profiled, scope
-from harborrl.profiling.inference import attach_sample, request_metrics
+from harborrl.profiling.inference import attach_sample, request_metrics, turn_tokens
 
 
 def _request(url, payload=None):
@@ -192,7 +192,10 @@ async def _generate(args, rollout_id, groups):
                                or type(row[1]) is not int or row[1] < 0 for row in rows):
                 raise ValueError('math generation requires exact token logprobs')
             response_ids = [row[1] for row in rows]
-            attach_sample(sample, request_metrics(meta, timing.duration, len(prompt), len(response_ids)))
+            with scope(group_id=group_key, rollout_id=rollout_id, trajectory_id=f"{group_key}:{sample.index}",
+                       request_id=timing.span_id):
+                turn_tokens(prompt, response_ids)
+                attach_sample(sample, request_metrics(meta, timing.duration, len(prompt), len(response_ids)))
             text = tokenizer.decode(response_ids, skip_special_tokens=True)
             if text != raw['text']:
                 raise ValueError('math serving text differs from output tokens')

@@ -4,6 +4,8 @@ HarborRL profiling is a framework capability: once it is enabled in a training c
 
 The implementation targets the current Slime v0.3.2 integration and Harbor v0.23.0 runtime. It extends HarborRL at its supported hook and actor-factory boundaries, rather than modifying the vendored upstream checkouts.
 
+For measured rollout bottlenecks, workload denominators and follow-up experiments, see [GPU utilization in native agent training](gpu-utilization.md).
+
 ## Enabling profiling
 
 Native and math training configs accept a `profiling` section. The normal low-overhead mode is the default:
@@ -24,7 +26,9 @@ profiling:
     snapshot_rollouts: []
     recorder: torch
   resource_sampler:
-    interval_sec: 10
+    interval_sec: 1
+  engine_sampler:
+    interval_sec: 1
 ```
 
 Commands that support config overrides can change one field:
@@ -71,7 +75,7 @@ The event schema is:
 
 ```json
 {
-  "schema_version": "harborrl-profile-event-v1",
+  "schema_version": "harborrl-profile-event-v2",
   "event_id": "unique-id",
   "time_utc": "2026-11-30T00:00:00.000000+00:00",
   "monotonic_time": 123.456,
@@ -160,8 +164,8 @@ Trace start/stop failures are diagnostic and do not invalidate training data. Th
 - `rank_scope: all` reports host timing for all ranks; kernel-level rank skew still requires the scheduled PyTorch trace.
 - SGLang queue, decode, and prefix-cache values are emitted only when the engine returns them in request metadata. Missing values are recorded as capability events rather than approximated as zero.
 - Harbor v0.23.0 does not emit an `environment-end` hook. The final environment duration is closed from the terminal trial result.
-- Exact tool execution duration is not available from the current Gateway trace contract. Tool calls are counted, but durations are not guessed.
-- GPU resource samples are node-level when collected through `nvidia-smi`; they include GPUs visible to the node, not only the actor's assigned device.
+- Harbor 0.23 lacks per-tool start/end hooks. The native harness audit reads a single identified tool result's explicit `toolUseResult.durationMs` when present. Each missing duration has a reason. Hook-capable harness events carry a hashed call ID and UTC boundaries.
+- `resource.gpu` is node-wide. Actor, serving scheduler and gateway processes also read their own PID samples via NVML.
 - CUDA peak memory in `resource.actor` is cumulative for the process rather than reset per rollout.
 
 No live GPU/SGLang training run was available during development. Validation covered the event contract, aggregation, actor installation, driver loop, trace lifecycle, config propagation, failure handling, Web API, and the existing CPU test suite. A production GPU run should confirm trace file size and capture overhead for the selected rollout windows.
@@ -180,3 +184,35 @@ No live GPU/SGLang training run was available during development. Validation cov
 - `harborrl/profiling/harbor.py`: Harbor v0.23.0 hook and result timing normalization.
 - `harborrl/backends/slime_v032/profile_actor.py`: Ray actor mixin and training-boundary instrumentation.
 - `harborrl/platform/profile_train.py`: profile-enabled synchronous training loop and launcher entrypoint.
+
+
+## Continuous measurements (schema v2)
+
+Install HarborRL in the SGLang environment so its `sglang.srt.plugins` entry point is discoverable. If the deployment selects plugins with `SGLANG_PLUGINS`, include `harborrl_profile`. Install `nvidia-ml-py` in each sampling environment. Profiling off registers no engine hooks. In metrics mode the training driver enables SGLang metrics. The gateway continues using non-streaming generation.
+
+| Observation | Source and interpretation |
+| --- | --- |
+| TTFT and decode | The SGLang scheduler returns its request-receive, forward-start, prefill-finish, first accepted output and final accepted output timestamps. `ttft_sec` starts at scheduler receipt. `prefill_sec` covers forward entry to prefill completion. `decode_sec` spans first to last token. These are host-side engine observations. Tokenizer receipt, when exposed, is separately labeled. With missing or unordered boundaries, the corresponding latency stays absent. |
+| Request throughput | `completion_tokens / client_e2e_sec` includes waiting. Decode uses `(completion_tokens - 1) / decode_sec`. The raw engine rate is flagged for an invalid unit domain, at most one token, over one million tokens/s, or more than a factor of two from a measured decode rate. Look at the flag before interpreting an engine rate. |
+| Scheduling | Each sampled scheduling decision records its actual batch size, current running decode batch and normal waiting queue length. `queue_depth` counts entries in that queue. Shard host, PID, rank and session identify each timeline. DP/TP ranks can report overlapping work. The interval controls downsampling and zero disables snapshots. Special-purpose queues and unsampled decisions have no inferred values. |
+| GPU | Each process polls NVML independently of actor span rank selection. PID-filtered SM utilization is integrated over consecutive device timestamps at most two seconds apart. `busy_process_sec` and `covered_process_sec` add process-seconds within a host, role and physical NVML index. Two busy PIDs can overlap. A first observation or a gap contributes no covered interval. NVML/driver/PID-namespace visibility and sparsely reported samples limit coverage. The driver retains independent node-wide NVML or `nvidia-smi` load. Set `resource_sampler.interval_sec` to downsample or zero to disable. |
+| Turn identity | Successful turns carry request/trajectory context, token counts, the first 16 hex digits of SHA-256 over little-endian unsigned 64-bit token IDs and each nonempty sequence's final ID. The profiling journal contains only these summaries. |
+| Checkpoint | A completed iteration records the observed save call boundary or `not_scheduled` with the scheduler reason. A completed call describes the driver operation. Async storage durability requires storage-side evidence. |
+| Clock | The first event per writer carries a bracketed monotonic/Unix anchor. Sampler threads query local `chronyc -n tracking` every 60 seconds. A normal leap status and signed offset permit conversion to the NTP reference. Root delay and dispersion describe its quality. Missing or stale calibration leaves `reference_unix_sec` null. Local observation time, host and monotonic order remain available. |
+
+`harborrl profile inspect` accepts a run directory or an extracted profile directory containing `events/`. V1 and v2 journals can coexist. Offline inspect reconstructs the full queue timeline. Live summaries retain a single latest processed sample and the total count. Raw journals remain the source of per-request evidence. `continuous.missing` and the GPU/queue missing reasons record coverage limitations.
+
+### Metrics budget from the heldout replay
+
+Windows CPU simulation, 1,000 one-second intervals, one active actor PID/GPU, one active serving PID/GPU and one scheduler. NVML input and scheduling decisions were simulated. The test used the actual metrics producers, asynchronous writer, uncompressed JSONL and inspect command. Producer wall time includes enqueue, process CPU includes the writer, and flush is included in drained wall time.
+
+| Source | Events per 1,000 s | JSONL bytes per 1,000 s | Producer wall ms | Process CPU ms | Drained wall ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Actor GPU | 1,000 | 477,887 | 21.485 | 46.875 | 34.752 |
+| Serving GPU | 1,000 | 479,871 | 20.471 | 31.250 | 34.530 |
+| Scheduler | 1,000 | 495,881 | 21.866 | 46.875 | 35.700 |
+| Total | 3,000 | 1,453,639 | 63.822 | 125.000 | 104.982 |
+
+For this topology, sampling every 10 s projects approximately 0.145 MB per 1,000 s for these three event streams. Scale GPU rows by reporting process/device pairs and scheduler rows by scheduler count. Clock observations, missing capabilities, request/turn events, baseline driver sampling, real NVML calls and production inference cost are outside this estimate. Windows process CPU counters have coarse resolution. A hardware training slowdown was not measured.
+
+The original held-out export yielded 20,182 valid events from eight rollouts. Process GPU coverage and queue snapshots were missing. An overlay of simulated v2 producer events reconstructed 250 actor and 750 serving busy process-seconds on device 0 and 1,000 scheduler samples, with zero additional drops or invalid events.

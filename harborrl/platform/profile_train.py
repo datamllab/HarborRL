@@ -12,6 +12,8 @@ from harborrl.profiling.detailed import sglang_capture
 
 def configure(args):
     settings = environment()
+    if settings["mode"] != "off":
+        args.sglang_enable_metrics = True
     args.use_wandb = settings["emit"]["wandb"]
     args.use_tensorboard = settings["emit"]["tensorboard"]
     args.tb_project_name = "harborrl"
@@ -87,7 +89,8 @@ def train(args, *, actor_cls=None, checked=False):
                         else:
                             ray.get(actor.async_train(rollout_id, data))
                     if args.release_train or should_run_periodic_action(rollout_id, args.save_interval, per_epoch, args.num_rollout):
-                        with Span("iteration.checkpoint"):
+                        with Span("iteration.checkpoint", status="scheduled",
+                                  reason="release_train" if args.release_train else "periodic_action"):
                             force_sync = args.release_train or rollout_id == args.num_rollout - 1
                             if actor_trains:
                                 actor.save_model(rollout_id, force_sync=force_sync)
@@ -95,6 +98,9 @@ def train(args, *, actor_cls=None, checked=False):
                                 critic.save_model(rollout_id, force_sync=force_sync)
                             if args.rollout_global_dataset:
                                 ray.get(manager.save.remote(rollout_id))
+                    else:
+                        emit_event("iteration.checkpoint", attributes={"status": "not_scheduled",
+                                   "reason": "save_disabled" if not args.save_interval else "interval_not_due"})
                     with Span("iteration.offload_train"):
                         if not args.offload_train:
                             (actor if actor_trains else critic).clear_memory()

@@ -38,7 +38,7 @@ def claude_config(profile, gateway_url, credential, max_output_tokens=8192):
         raise ValueError("positive Claude output budget required")
     # Some bundled runtimes do not interpret CIDR blocks in NO_PROXY.  The
     # policy gateway is the one mandatory direct route for every attempt.
-    return {"name": "claude-code", "model_name": profile["model"],
+    return {"import_path": "harborrl.harnesses.offline_claude:TokenOnlyClaudeCode", "model_name": profile["model"],
             "override_timeout_sec": profile["agent_timeout_sec"],
             "override_setup_timeout_sec": profile["setup_timeout_sec"],
             "kwargs": kwargs,

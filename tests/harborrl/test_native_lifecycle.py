@@ -16,6 +16,60 @@ PROFILE = {"cli_version": "2.1.0", "model": "policy", "max_turns": 4,
            "agent_timeout_sec": 60, "setup_timeout_sec": 60, "verifier_timeout_sec": 60}
 
 
+def test_claude_trajectory_keeps_tokens_without_pricing(tmp_path, monkeypatch):
+    pytest.importorskip("harbor.agents.installed.claude_code")
+    from harbor.models.agent.context import AgentContext
+    from harborrl.harnesses.offline_claude import TokenOnlyClaudeCode
+
+    session = tmp_path / "sessions/projects/example"
+    session.mkdir(parents=True)
+    event = {"type": "assistant", "sessionId": "example", "timestamp": "2026-01-01T00:00:00Z",
+             "message": {"id": "m1", "model": "policy", "role": "assistant",
+                         "content": [{"type": "text", "text": "ok"}],
+                         "usage": {"input_tokens": 10, "output_tokens": 2}}}
+    (session / "example.jsonl").write_text(json.dumps(event))
+    (tmp_path / "claude-code.txt").write_text('{"type":"result","total_cost_usd":1.25}\n')
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    context = AgentContext()
+    TokenOnlyClaudeCode(logs_dir=tmp_path, model_name="policy").populate_context_post_run(context)
+    output = json.loads((tmp_path / "trajectory.json").read_text())
+    assert (context.n_input_tokens, context.n_output_tokens, context.cost_usd) == (10, 2, None)
+    assert output["final_metrics"].get("total_cost_usd") is None
+    assert all(step.get("metrics", {}).get("cost_usd") is None for step in output["steps"])
+
+
+@pytest.fixture(params=['standard', 'offline'])
+def configured_runner_agent(request):
+    from harborrl.rollout.harbor_job.runner import runner_agent
+
+    offline = request.param == 'offline'
+    installation = {'version': PROFILE['cli_version']} if offline else None
+    config = runner_agent({'profile': PROFILE, 'credential': 'synthetic', 'max_output_tokens': 16},
+                          'http://gateway', {'installation': installation} if offline else None)
+    return config, installation
+
+
+def test_runner_claude_import_path(configured_runner_agent):
+    config, installation = configured_runner_agent
+    expected = 'OfflineClaudeCode' if installation else 'TokenOnlyClaudeCode'
+    assert config['import_path'] == 'harborrl.harnesses.offline_claude:' + expected
+    assert 'name' not in config
+    assert ('installation' in config['kwargs']) == bool(installation)
+    assert config['kwargs'].get('installation') == installation
+
+
+def test_harbor_initializes_runner_agent(configured_runner_agent, tmp_path):
+    pytest.importorskip('harbor')
+    from harbor.agents.factory import AgentFactory
+    from harbor.models.trial.config import AgentConfig
+    from harborrl.harnesses.offline_claude import OfflineClaudeCode, TokenOnlyClaudeCode
+
+    config, installation = configured_runner_agent
+    agent = AgentFactory.create_agent_from_config(AgentConfig.model_validate(config), logs_dir=tmp_path)
+    assert type(agent) is (OfflineClaudeCode if installation else TokenOnlyClaudeCode)
+    assert getattr(agent, 'installation', None) == installation
+
+
 def test_credential_cannot_rebind_another_attempt(tmp_path):
     registry = TraceRegistry(tmp_path)
     registry.register(identity(), "trial", credential="secret")
@@ -35,6 +89,8 @@ def test_restart_cannot_reopen_persisted_attempt(tmp_path):
 
 def test_profile_controls_reach_agent_and_host():
     config = claude_config(PROFILE, "http://gateway:8000", "token")
+    assert config["import_path"] == "harborrl.harnesses.offline_claude:TokenOnlyClaudeCode"
+    assert "name" not in config
     assert config["kwargs"]["disallowed_tools"] == "Agent,Task"
     disabled = claude_config({**PROFILE, "disallowed_tools": "Agent,Task,WebSearch,WebFetch"},
                              "http://gateway:8000", "token")

@@ -44,7 +44,8 @@ class Gateway:
                 raise ProtocolError("sampling parameters differ from attempt manifest")
             response_id = "msg_" + secrets.token_hex(16)
             try:
-                generated = self.backend.generate(converted, identity, response_id)
+                with scope(response_id=response_id):
+                    generated = self.backend.generate(converted, identity, response_id)
             except Exception as exc:
                 if _transport_failure(exc):
                     failure_kind = 'upstream-transport'
@@ -167,6 +168,12 @@ def make_server(gateway, host="127.0.0.1", port=0, *, max_body_bytes=8 * 1024 * 
         # One thread per connection; the kernel backlog bounds queued peers.
         daemon_threads = True
         request_queue_size = 128
+
+        def serve_forever(self, poll_interval=0.5):
+            from harborrl.profiling.resources import process_sampling
+            with scope(root=getattr(gateway, "profile_root", None), settings=getattr(gateway, "profiling", None),
+                       role="gateway"), process_sampling():
+                super().serve_forever(poll_interval)
 
     server = Server((host, port), Handler)
     return server

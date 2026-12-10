@@ -5,16 +5,24 @@ updated through the caller's drained pool barrier. Before/after probes alone
 are deliberately insufficient. This adapter does not load models on import.
 """
 import json
+import logging
 from pathlib import Path
 from urllib import request
+from urllib.error import HTTPError, URLError
 
-from harborrl.profiling import Span, profiled
+from harborrl.profiling import Span, emit_event, profiled
 from harborrl.profiling.events import current
-from harborrl.profiling.inference import request_metrics
+from harborrl.profiling.inference import request_metrics, turn_tokens
 
 from harborrl.trajectories.native import digest, finite, publish
 
 from .messages import ProtocolError
+
+
+def rejection(error, code):
+    # Preserve the public exception class and message (also used by the trace seal).
+    error.reason_code = code
+    return error
 
 
 class SGLangBackend:
@@ -37,7 +45,8 @@ class SGLangBackend:
     def prepare(self, converted):
         ids = self.model_adapter.render_chat(self.tokenizer, converted)
         if len(ids) + converted["sampling"]["max_new_tokens"] > self.max_context:
-            raise ProtocolError("context budget exceeded; implicit truncation is forbidden")
+            raise rejection(ProtocolError("context budget exceeded; implicit truncation is forbidden"),
+                            "token_validation.input_ids")
         return ids
 
     def count_tokens(self, converted):
@@ -74,7 +83,60 @@ class SGLangBackend:
         return states
 
     def generate(self, converted, identity, response_id):
-        ids = self.prepare(converted)
+        output = None
+        payload = None
+        try:
+            ids = self.prepare(converted)
+            payload = self._payload(ids, converted, identity)
+            req = request.Request(self.endpoint + "/generate", data=json.dumps(payload).encode(),
+                                  headers={"Content-Type": "application/json"})
+            with Span("inference.request") as timing:
+                with self.opener.open(req, timeout=self.timeout) as response:
+                    try:
+                        output = json.load(response)
+                    except ValueError as exc:
+                        raise rejection(exc, 'output_format.response_body')
+            result = self.decode(output, payload, converted, identity, response_id)
+            if current()['settings']['mode'] != 'off':
+                turn_tokens(ids, result['output_ids'])
+                result['profile_metrics'] = request_metrics(output.get('meta_info', {}), timing.duration,
+                                                            len(ids), len(result.get('output_ids', [])))
+            return result
+        except (TimeoutError, URLError) as exc:
+            if (isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError)
+                    or isinstance(exc, HTTPError) and exc.code in (408, 504)):
+                rejection(exc, 'timeout.generate')
+                emit_event('inference.rejection', attributes={'error_type': exc.reason_code})
+                if self.rejected_root is not None:
+                    path = self.rejected_root / digest(identity.to_dict()) / (digest(response_id) + '.json')
+                    try:
+                        publish(path, {'identity': identity.to_dict(), 'response_id': response_id,
+                                       'training_use': False, 'error_type': type(exc).__name__,
+                                       'reason_code': exc.reason_code})
+                    except (OSError, ValueError) as storage_error:
+                        logging.getLogger(__name__).warning('Timeout evidence unavailable (%s)',
+                                                            type(storage_error).__name__)
+            raise
+        except (ValueError, TypeError, KeyError) as exc:
+            code = getattr(exc, 'reason_code', 'protocol_field.generate')
+            rejection(exc, code)
+            emit_event('inference.rejection', attributes={'error_type': code})
+            from harborrl.rollout.harbor_job.coordinator import notify_rejection
+            try:
+                notify_rejection(identity, response_id, code, current()['root'])
+                if self.rejected_root is not None:
+                    evidence = {"identity": identity.to_dict(), "response_id": response_id,
+                        "error_type": type(exc).__name__, "reason_code": code, "training_use": False,
+                        "serving_input": payload, "converted_request": converted,
+                        "serving_output": output, "serving_output_digest": digest(output)}
+                    path = self.rejected_root / digest(identity.to_dict()) / (digest(response_id) + '.json')
+                    publish(path, evidence)
+            except (OSError, ValueError, TypeError) as storage_error:
+                # Diagnostic I/O must never turn a confirmed rejection into a transport retry.
+                raise ValueError('rejected generation evidence could not be persisted') from storage_error
+            raise
+
+    def _payload(self, ids, converted, identity):
         sampling = dict(converted['sampling'])
         if self.sampling_seed is not None:
             sampling['sampling_seed'] = int(digest({
@@ -82,67 +144,55 @@ class SGLangBackend:
                 'group': identity.group_id, 'slot': identity.slot_id,
                 'task': identity.task_digest, 'input_ids': ids,
             }), 16) % 2**31
-        payload = {"input_ids": ids, "sampling_params": sampling,
-                   "return_logprob": True, "stream": False}
-        req = request.Request(self.endpoint + "/generate", data=json.dumps(payload).encode(),
-                              headers={"Content-Type": "application/json"})
-        with Span("inference.request") as timing:
-            with self.opener.open(req, timeout=self.timeout) as response:
-                output = json.load(response)
-        try:
-            result = self.decode(output, payload, converted, identity, response_id)
-            if current()['settings']['mode'] != 'off':
-                result['profile_metrics'] = request_metrics(output.get('meta_info', {}), timing.duration,
-                                                            len(ids), len(result.get('output_ids', [])))
-            return result
-        except (ValueError, TypeError, KeyError) as exc:
-            if self.rejected_root is not None:
-                # Keep rejected generations outside the trainable trace. Never
-                # replay them automatically or include HTTP credentials here.
-                evidence = {"identity": identity.to_dict(), "response_id": response_id,
-                    "error_type": type(exc).__name__, "training_use": False,
-                    "serving_input": payload, "converted_request": converted,
-                    "serving_output": output, "serving_output_digest": digest(output)}
-                path = self.rejected_root / digest(identity.to_dict()) / (digest(response_id) + '.json')
-                try:
-                    publish(path, evidence)
-                except (OSError, ValueError, TypeError) as storage_error:
-                    # A failed diagnostic write is not a backend transport fault.
-                    raise ValueError('rejected generation evidence could not be persisted') from storage_error
-            raise
+        return {"input_ids": ids, "sampling_params": sampling,
+                "return_logprob": True, "stream": False}
 
     @profiled("inference.decode_validate")
     def decode(self, output, payload, converted, identity, response_id):
+        if not isinstance(output, dict):
+            raise rejection(TypeError('generation response must be an object'), 'output_format.response_body')
         meta = output.get("meta_info", {})
+        if not isinstance(meta, dict):
+            raise rejection(TypeError('generation metadata must be an object'), 'protocol_field.meta_info')
         if str(meta.get("weight_version", "")) != identity.policy_version:
-            raise ValueError("missing or mismatched generation-time weight version")
+            raise rejection(ValueError("missing or mismatched generation-time weight version"),
+                            "protocol_field.meta_info.weight_version")
         rows = meta.get("output_token_logprobs")
         if not isinstance(rows, list) or not rows or any(
             not isinstance(r, (list, tuple)) or len(r) < 2 or not finite(r[0]) or r[0] > 0
             or type(r[1]) is not int or r[1] < 0 for r in rows
         ):
-            raise ValueError("missing or malformed generation logprobs")
+            raise rejection(ValueError("missing or malformed generation logprobs"),
+                            "token_validation.meta_info.output_token_logprobs")
         text = output.get("text")
         if not isinstance(text, str):
-            raise TypeError("missing generation text")
+            raise rejection(TypeError("missing generation text"),
+                            "output_format.text")
         output_ids = [row[1] for row in rows]
         reported_ids = output.get("output_ids")
         if reported_ids is not None and reported_ids != output_ids:
-            raise ValueError("serving output token IDs disagree with logprob evidence")
-        decoded = self.tokenizer.decode(output_ids, skip_special_tokens=True)
+            raise rejection(ValueError("serving output token IDs disagree with logprob evidence"),
+                            "token_validation.output_ids")
+        try:
+            decoded = self.tokenizer.decode(output_ids, skip_special_tokens=True)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise rejection(exc, 'token_validation.output_ids')
         finish = meta.get("finish_reason", {})
         if not isinstance(finish, dict) or finish.get("type") not in ("stop", "length"):
-            raise ValueError("unsupported serving finish reason")
+            raise rejection(ValueError("unsupported serving finish reason"),
+                            "protocol_field.meta_info.finish_reason")
         # SGLang may omit the explicitly matched terminal stop string from text.
         # Nothing else may be dropped, appended, or whitespace-normalized.
         matched = finish.get("matched")
         stop_sequence = matched if (finish["type"] == "stop" and isinstance(matched, str)
                                     and matched in converted["sampling"]["stop"]) else None
         if decoded != text and not (stop_sequence and decoded == text + stop_sequence):
-            raise ValueError("serving text disagrees with output token IDs")
-        blocks = self.model_adapter.parse_output(
-            text, response_id=response_id, tools=converted["tools"]
-        )
+            raise rejection(ValueError("serving text disagrees with output token IDs"),
+                            "token_validation.text")
+        try:
+            blocks = self.model_adapter.parse_output(text, response_id=response_id, tools=converted["tools"])
+        except (ValueError, TypeError, KeyError) as exc:
+            raise rejection(exc, 'output_format.text')
         has_tools = any(b["type"] == "tool_use" for b in blocks)
         declared = {tool['function']['name'] for tool in converted['tools']}
         unavailable = [{'id': b['id'], 'name': b['name']} for b in blocks

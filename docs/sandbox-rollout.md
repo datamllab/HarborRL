@@ -8,6 +8,12 @@ Docker is the default. To select OpenSandbox, install `pip install -e '.[sandbox
 
 Set `harbor.environment.runtime: sandbox` and `harbor.environment.config` in training YAML. For service placement set `rollout.provider: sandbox`. Local transport requires an empty worker list. SSH transport requires explicit workers, the adapter on each runner and identical shared paths. For Dockerfile tasks bind the original built image to `task_digests`. These digests cover task bytes and modes. A changed task cannot fall back to a name match.
 
+## Floo sandboxes
+
+[Floo](https://getfloo.com) runs each task in an isolated micro-VM sandbox. To select it, install `pip install -e '.[sandbox]'` (which includes the `floo-sandbox` SDK) on a Linux runner with Python 3.12+ and Harbor 0.23.0, and start from the [Floo Sandbox configuration](../examples/native/floo-sandbox.yaml). The credential file (mode 600) holds a Floo API key; set `options.org_id` only when a personal key spans organizations. Each binding names a registry image Floo pulls for the task, and `options.app_name` names the Floo app the sandboxes belong to. Admission, startup slots, lifecycle records and cleanup debt work exactly as for OpenSandbox.
+
+Floo sandbox sizes top out at 4 vCPUs and 4 GiB of memory, so tasks requesting more are rejected at start. The agent gateway URL is passed through unchanged and must be reachable from the public internet. Independent cleanup reconciliation still speaks the OpenSandbox inventory protocol, so an unresolved Floo cleanup keeps its admission debt until an operator terminates the sandbox in Floo and resolves the receipt; see the adapter module docstring.
+
 Inspect the resolved command in a dry run. `deployment.layout: colocate` requires actor, rollout and total GPU counts to match. Only this layout passes `--colocate` to Slime. Split placement keeps training and serving allocations separate.
 
 ## Agent installation and admission

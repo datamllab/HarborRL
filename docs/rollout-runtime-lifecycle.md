@@ -1,78 +1,19 @@
-# Rollout Lifecycle and Recovery
+# Recover a rollout runtime
 
-## GPU Layout
+[简体中文](zh/rollout-runtime-lifecycle.md) · [Guide index](README.md)
 
-`deployment.layout: colocate` requires equal actor, rollout, and total GPU counts.
-The Slime launcher passes `--colocate` only for that layout. Split deployments
-omit it. The final argv is recorded in the run's command evidence, including in
-dry-run mode.
+## GPU layout
 
-## Trace Memory
+Inspect the resolved command in a dry run. `deployment.layout: colocate` requires actor, rollout and total GPU counts to match. Only this layout passes `--colocate` to Slime. Split placement keeps training and serving allocations separate.
 
-Closing an attempt revokes its credential. Sealing still requires every pending
-request to drain. After `trace.json` is successfully persisted, the registry
-releases the full turns and errors. Repeated sealing reads the immutable record
-from disk. Failed writes retain the payload so sealing can be retried.
+## Trace memory
 
-The registry retains small attempt records to enforce attempt and credential
-uniqueness and policy barriers. Training samples retain their current trajectory
-evidence for as long as the training backend needs those samples.
+Closing an attempt revokes its credential. Sealing waits for pending requests, persists `trace.json`, then releases full turns and errors. Repeated sealing reads the immutable record. A failed write retains the payload for retry. Small identity records remain to enforce uniqueness and policy barriers.
 
-## Cleanup Recovery
+## Cleanup recovery
 
-Docker and Sandbox both stop automatic retries when an attempt produces
-`cleanup-required.json`. Queued attempts are checked before starting a Runner;
-already running attempts finish or are cancelled with cleanup awaited. A runtime
-also scans its `native-rollouts` directory before opening the gateway, so restarting
-the same run cannot bypass unresolved cleanup.
+Unresolved `cleanup-required.json` blocks new Docker and Sandbox attempts, including after restart. Inspect the attempt and nested runner records, identify the owning host, and verify removal of the corresponding resources there. Retain other evidence. Resolve only confirmed markers. Sandbox debt requires [independent reconciliation](sandbox-rollout.md#independent-cleanup-and-admission-debt). Unknown ownership keeps admission closed.
 
-1. Read each marker reported by the error, including any nested
-   `runner/cleanup-required.json`. Coordinator markers include the attempt identity
-   and Runner host (`null` means local execution).
-2. Inspect the matching Harbor Docker or Sandbox resources on that host and
-   confirm that deletion has completed. Retain the attempt's other evidence.
-3. Remove only the markers whose resources have been confirmed clean. Both the
-   attempt-level and nested Runner markers must be resolved.
-4. Restart or resume the run. Admission reopens when no unresolved marker remains.
+## Embedded event loop
 
-There is no automatic deletion of potentially live resources during recovery.
-
-## Embedded Event Loop
-
-Successive synchronous Slime rollout calls reuse one event loop and one cached
-runtime. The runtime's semaphore and Sandbox admission semaphores belong to that
-loop. Changing the runtime configuration requires closing the previous runtime.
-Using a cached runtime from another loop raises `RuntimeLifecycleError` immediately.
-
-`harborrl.rollout.runtime.close_runtime()` cancels and awaits outstanding embedded
-tasks, closes the gateway, then closes async generators, the executor, and the
-loop. Call it between rollout calls, outside an active event loop; process exit also
-registers cleanup. The implementation supports Python 3.10. The manager-side
-RolloutService continues to use its own persistent loop.
-
-## CPU Regression Checks
-
-These checks use synthetic serving, mock resource allocation, real local Runner
-subprocesses, shell dry-runs, and stub bootstrap commands. They do not need CUDA,
-model weights, Docker, Harbor, Slime, or the Sandbox SDK.
-
-```bash
-python3 -m pytest -q \
-  tests/harborrl/test_backend_bootstrap.py \
-  tests/harborrl/test_native_training.py \
-  tests/harborrl/test_native_gateway.py \
-  tests/harborrl/test_native_lifecycle.py \
-  tests/harborrl/test_native_terminal.py \
-  tests/harborrl/test_rollout_runtime.py \
-  tests/harborrl/test_rollout_runtime_lifecycle.py \
-  tests/harborrl/test_sandbox.py \
-  tests/harborrl/test_sandbox_runtime.py \
-  tests/harborrl/test_slime_v032_exporter.py \
-  tests/harborrl/test_rollout_service.py \
-  tests/harborrl/test_delivery_barrier.py
-```
-
-GPU acceptance remains separate: run multi-round split and colocate training,
-check serving/training memory behavior, verify policy version transitions, and
-exercise cleanup against actual Docker/Sandbox resources. CPU tests establish
-the scheduling and lifecycle contracts, not live model or GPU correctness.
+Successive synchronous Slime calls share a cached runtime, event loop and semaphores. Between calls, outside an active loop, use `harborrl.rollout.runtime.close_runtime()` before changing configuration. It cancels and awaits tasks, closes the gateway and shuts down the executor and loop. Cross-loop reuse raises `RuntimeLifecycleError`. RolloutService owns a separate persistent loop.

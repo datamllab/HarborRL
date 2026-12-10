@@ -14,14 +14,19 @@ parser = argparse.ArgumentParser(description="Audit public files and optional ne
 parser.add_argument("--history-base", help="Check every commit after this ancestor, including deleted documents.")
 args = parser.parse_args()
 
-public_documents = {
-    "CONTRIBUTING.md", "NOTICE.md", "README.md", "README_zh.md", "SECURITY.md",
-    "configs/harbor_hub/public_compatibility_summary.md",
-    "configs/harbor_hub/public_compatibility_summary_zh.md",
+public_guides = {
     "docs/agents/environment-check.md", "docs/configuration-wizard.md",
     "docs/deployment.md", "docs/math-distill.md", "docs/sandbox-rollout.md",
     "docs/rollout-runtime-lifecycle.md", "docs/profiling-completeness.md",
     "docs/train-inference-consistency.md", "docs/web-console.md", "docs/gpu-utilization.md",
+}
+public_documents = {
+    *public_guides,
+    *("docs/zh/" + name.removeprefix("docs/") for name in public_guides),
+    "CONTRIBUTING.md", "NOTICE.md", "README.md", "README_zh.md", "SECURITY.md",
+    "configs/harbor_hub/public_compatibility_summary.md",
+    "configs/harbor_hub/public_compatibility_summary_zh.md",
+    "docs/README.md", "docs/zh/README.md",
     "practices/h_cluster/README.md", "harborrl/webui/static/lucide-LICENSE.txt",
 }
 

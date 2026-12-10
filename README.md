@@ -20,6 +20,12 @@
 
 ---
 
+## Native task smoke
+
+Run `bash examples/native/cpu_contract_smoke.sh` from the checkout. A deterministic CPU policy queries a new local table through the native Messages and Qwen tool protocol. The verifier checks the executed lookup, the result consumed on the next turn and the final answer. The JSON receipt contains the call ID, value digests and reward.
+
+For offline model inference, install compatible PyTorch and Transformers and run `bash examples/native/cpu_contract_smoke.sh --checkpoint /path/to/local-qwen` with an existing trusted, tool-capable Qwen safetensors checkpoint and tokenizer. Both modes use the same read-only executor and verifier. Run `python -m examples.native.export_contract` separately to check synthetic training export.
+
 ## News
 
 - **2026-12-10** Added detailed profiling to pinpoint wait times. Native Claude rollouts skip cost recording to avoid pricing lookup timeouts.

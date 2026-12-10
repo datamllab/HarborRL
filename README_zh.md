@@ -20,6 +20,12 @@
 
 ---
 
+## 原生任务冒烟检查
+
+在检出目录运行 `bash examples/native/cpu_contract_smoke.sh`。确定性 CPU 策略通过原生 Messages 与 Qwen 工具协议查询新生成的本地表格。验证器核对实际查询、下一轮收到的返回值与最终答案。JSON 收据记录调用 ID、值摘要和奖励。
+
+如需离线模型推理，安装兼容的 PyTorch 与 Transformers，然后运行 `bash examples/native/cpu_contract_smoke.sh --checkpoint /path/to/local-qwen`，指定已有、受信任且支持工具调用的 Qwen safetensors 权重与分词器目录。两种模式使用同一只读执行器与验证器。可单独运行 `python -m examples.native.export_contract` 检查合成训练数据导出。
+
 ## News
 
 - **2026-12-10** 增加详细profiling定位等待时间。原生 claude rollout 不记录金额，避免查询超时。

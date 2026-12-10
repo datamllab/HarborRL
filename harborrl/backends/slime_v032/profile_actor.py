@@ -6,6 +6,7 @@ from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from harborrl.profiling import Span, emit_event, flush, profiled, scope
 from harborrl.profiling.config import environment
 from harborrl.profiling.detailed import device_capture
+from harborrl.profiling.resources import start_process_sampler
 from harborrl.profiling.sinks import install_slime_logging, install_slime_timers
 
 
@@ -46,6 +47,8 @@ class ProfileActorMixin:
         install_slime_logging()
         install_slime_timers()
         with scope(role="actor", rank=self._rank, disabled=self._profile_disabled), Span("startup.actor"):
+            with scope(disabled=False):
+                start_process_sampler()
             result = super().init(args, *positional, **kwargs)
             if not self._profile_disabled and getattr(self, "optimizer", None) is not None:
                 install_training_boundaries(self.optimizer)

@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 from harbor.environments.opensandbox import OpenSandboxEnvironment
 
+from harborrl.profiling import Span
 from harborrl.rollout.harbor_job.sandbox_config import read_credential
 from harborrl.trajectories.native import digest, publish
 
@@ -130,7 +131,8 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
             raise RuntimeError('Sandbox startup slot already reserved')
         self.record_state('waiting')
         reservation = startup_slot(self.startup_dir, self.cfg['startup_concurrency'])
-        await reservation.__aenter__()
+        with Span('harbor.environment.wait_startup_slot'):
+            await reservation.__aenter__()
         self._startup_reservation = reservation
         try:
             self.record_state('reserved')
@@ -194,7 +196,8 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
             self.record['sandbox_id'] = sandbox.id
             self.record_state('created')
             try:
-                await asyncio.wait_for(self._wait_until_ready(sandbox), self.cfg['create_timeout_s'])
+                with Span('harbor.environment.wait_ready'):
+                    await asyncio.wait_for(self._wait_until_ready(sandbox), self.cfg['create_timeout_s'])
                 self.record_state('ready')
                 return sandbox
             except BaseException as exc:  # noqa: BLE001 - cleanup before redacting SDK errors

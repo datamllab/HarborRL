@@ -22,6 +22,7 @@
 
 ## News
 
+- **2026-12-10** Added detailed profiling to pinpoint wait times. Native Claude rollouts skip cost recording to avoid pricing lookup timeouts.
 - **2026-12-07** Added [continuous profiling](docs/profiling-completeness.md) for training and rollout: structured event streams, live per-rollout summaries, resource sampling, and optional PyTorch/SGLang traces and memory snapshots, configurable per training config.
 - **2026-11-24** Enabled [Hub training](docs/deployment.md#hub-training-with-remote-workers) with Docker and OpenSandbox workers.
 - **2026-11-24** Improved [rollout recovery and cleanup](docs/sandbox-rollout.md), with checkpoint retention and resume support.
@@ -46,6 +47,8 @@ HarborRL supports flexible combinations of **Models × Algorithms × Tasks × Ha
 - **Harnesses:** RL training with **40+** harness frameworks, including Claude Code, Codex, LangGraph, SWE-agent, and more.
 
 ## Quick Start
+
+The [user guides](docs/README.md) cover configuration, execution and diagnosis.
 
 The default CPU install does not need a Sandbox SDK or cluster account.
 For controller placement, see [deployment](docs/deployment.md). For optional
@@ -77,8 +80,8 @@ Expected result: uv executes the installed entry point and tests without activat
 For native training, install the pinned backend stack in a writable location:
 
 ```bash
-bash scripts/bootstrap_backends.sh <Path to HarborRL backends>
-. <Path to HarborRL backends>/harborrl-backend.env
+bash scripts/bootstrap_backends.sh "$BACKEND_DIR"
+. "$BACKEND_DIR/harborrl-backend.env"
 ```
 
 ### Train
@@ -86,20 +89,20 @@ bash scripts/bootstrap_backends.sh <Path to HarborRL backends>
 After installation, choose one of the two configuration styles:
 
 ```bash
-# Compose the four experiment dimensions.
+# Compose the four training dimensions.
 uv run harborrl train -model qwen3-8B -harness claude-code -task terminal-bench -alg grpo
 
-# Load a complete, reproducible experiment definition.
-uv run harborrl train <Path to config.yaml>
+# Load a complete, reproducible training configuration.
+uv run harborrl train "$CONFIG"
 ```
 
 For a bootstrap-aware YAML launch, use:
 
 ```bash
-bash scripts/launch_native.sh --config <Path to config.yaml> --backends <Path to HarborRL backends>
+bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR"
 ```
 
-The command style is a shorthand over `config.yaml` in the working directory (or the file selected with `--config`) and selects the four experiment dimensions. The YAML style is the complete launch definition: it also pins checkpoints, workers, serving settings, GPU topology, sampling limits, and output locations. Start from [examples/native/train_qwen_native.yaml](examples/native/train_qwen_native.yaml) and keep site-specific files outside the repository.
+The command style is a shorthand over `config.yaml` in the working directory (or the file selected with `--config`) and selects the four training dimensions. The YAML style is the complete launch definition: it also pins checkpoints, workers, serving settings, GPU topology, sampling limits, and output locations. Start from [examples/native/train_qwen_native.yaml](examples/native/train_qwen_native.yaml) and keep site-specific files outside the repository.
 
 ## See HarborRL in Action
 
@@ -127,12 +130,12 @@ uv run harborrl web
 
 ## AI-assisted Configure
 
-Use `harborrl options` to browse capabilities offline, `harborrl init` for interactive or answer-file setup, and `harborrl web` for the local console. See the [configuration guide](docs/configuration-wizard.md) for the full workflow including AI-agent deployment.
+Use `harborrl options` to browse capabilities offline, `harborrl init` for interactive or answer-file setup, and `harborrl web` for the local console. See the [configuration guide](docs/deployment.md#configuration-wizard) for the full workflow including AI-agent deployment.
 
 
 ## Task Configuration
 
-Training uses one YAML file with a fixed schema; see [task configuration](docs/task-configuration.md) for the full field reference, task directory layout, and catalog locking.
+Training uses one YAML file. Start with the [native training example](examples/native/train_qwen_native.yaml) and follow the [configuration guide](docs/deployment.md#configuration-wizard) to prepare task paths and digests.
 
 
 ## License

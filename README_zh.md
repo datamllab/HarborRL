@@ -22,6 +22,7 @@
 
 ## News
 
+- **2026-12-10** 增加详细profiling定位等待时间。原生 claude rollout 不记录金额，避免查询超时。
 - **2026-12-07** 新增[持续 profiling 能力](docs/profiling-completeness.md)：训练与 rollout 全链路结构化事件、实时 per-rollout 汇总、资源采样，以及可选的 PyTorch/SGLang trace 与内存快照，可通过训练配置直接开启。
 - **2026-11-24** 打通 [Hub 训练闭环](docs/deployment.md#hub-training-with-remote-workers)，支持远程 Docker 与 OpenSandbox worker、轨迹完整性校验，并通过真实 GPU 训练链路验证。
 - **2026-11-24** 完善 [rollout 异常恢复与资源清理](docs/sandbox-rollout.md)，新增 checkpoint 空间检查、保留策略及恢复后续训支持。
@@ -47,8 +48,10 @@ HarborRL 支持 **Models × Algorithms × Tasks × Harnesses (MATH)** 的灵活�
 
 ## 快速开始
 
+[中文手册](docs/zh/README.md)按配置、运行与诊断组织。
+
 默认 CPU 安装不需要 Sandbox SDK 或集群账号。
-controller 与 GPU 的部署方式见[部署指南](docs/deployment.md)，可选的标准 OpenSandbox 执行方式见[Sandbox rollout 指南](docs/sandbox-rollout.md)。
+controller 与 GPU 的部署方式见[部署指南](docs/zh/deployment.md)，可选的标准 OpenSandbox 执行方式见[Sandbox rollout 指南](docs/zh/sandbox-rollout.md)。
 独立安装的 [H-cluster 实践包](practices/h_cluster/README.md)提供 Brainbox 部署与受限网络中继示例。
 
 ### 安装
@@ -75,8 +78,8 @@ uv run pytest
 如需原生训练，请把固定版本的 native 训练栈安装到可写位置：
 
 ```bash
-bash scripts/bootstrap_backends.sh <Path to HarborRL backends>
-. <Path to HarborRL backends>/harborrl-backend.env
+bash scripts/bootstrap_backends.sh "$BACKEND_DIR"
+. "$BACKEND_DIR/harborrl-backend.env"
 ```
 
 ### 训练
@@ -84,20 +87,20 @@ bash scripts/bootstrap_backends.sh <Path to HarborRL backends>
 完成安装后，从两种配置方式中选择一种：
 
 ```bash
-# 直接组合四个实验维度。
+# 直接组合四个训练维度。
 uv run harborrl train -model qwen3-8B -harness claude-code -task terminal-bench -alg grpo
 
-# 加载完整且可复现的实验定义。
-uv run harborrl train <Path to config.yaml>
+# 加载完整且可复现的训练配置。
+uv run harborrl train "$CONFIG"
 ```
 
 如需让 YAML 启动过程自动感知并引导后端，请使用：
 
 ```bash
-bash scripts/launch_native.sh --config <Path to config.yaml> --backends <Path to HarborRL backends>
+bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR"
 ```
 
-命令方式是基于当前目录 `config.yaml`（或通过 `--config` 选择的文件）的简写形式，用于选择四个实验维度。YAML 方式是完整的启动定义，还会固定 checkpoint、worker、serving 设置、GPU 拓扑、采样限制和输出位置。可以从[示例配置](examples/native/train_qwen_native.yaml)开始，并把站点专属文件保存在仓库外。
+命令方式是基于当前目录 `config.yaml`（或通过 `--config` 选择的文件）的简写形式，用于选择四个训练维度。YAML 方式是完整的启动定义，还会固定 checkpoint、worker、serving 设置、GPU 拓扑、采样限制和输出位置。可以从[示例配置](examples/native/train_qwen_native.yaml)开始，并把站点专属文件保存在仓库外。
 
 ## 操作演示
 
@@ -125,12 +128,12 @@ uv run harborrl web
 
 ## AI 辅助配置
 
-使用 `harborrl options` 离线浏览能力，`harborrl init` 交互式或答案文件配置，`harborrl web` 打开本地控制台。完整工作流（含 AI 代理部署）见[配置指南](docs/configuration-wizard.md)。
+使用 `harborrl options` 离线浏览能力，`harborrl init` 交互式或答案文件配置，`harborrl web` 打开本地控制台。完整工作流（含 AI 代理部署）见[配置指南](docs/zh/deployment.md#configuration-wizard)。
 
 
 ## 任务配置
 
-训练使用单个 YAML 文件配置；完整字段说明、任务目录结构与 catalog 锁定见[任务配置](docs/task-configuration.md)。
+训练使用单个 YAML 文件。可参照[原生训练配置示例](examples/native/train_qwen_native.yaml)，并按[配置向导](docs/zh/deployment.md#configuration-wizard)准备任务目录与摘要。
 
 
 ## License

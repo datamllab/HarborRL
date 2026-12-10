@@ -15,6 +15,9 @@ dependencies = [
 [project.scripts]
 harborrl = "harborrl.cli:main"
 
+[project.entry-points."sglang.srt.plugins"]
+harborrl_profile = "harborrl.profiling.engine:register"
+
 [project.optional-dependencies]
 distill = [
   "torch>=2.5,<3",

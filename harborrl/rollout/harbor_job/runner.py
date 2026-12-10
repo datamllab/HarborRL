@@ -18,7 +18,32 @@ from harborrl.math_registry import CLAUDE_CODE_HARNESS, NATIVE_TASK_PROVIDER
 from harborrl.rollout.harbor_job.bindings import environment_timeouts
 from harborrl.trajectories.native import Identity, digest, publish
 from harborrl.profiling import Span, emit_event, flush, scope
+from harborrl.profiling.events import writer
 from harborrl.profiling.harbor import TrialTimings
+
+
+class HandoffTiming(contextlib.ExitStack):
+    def event(self, name):
+        if name == 'agent-end':
+            self.enter_context(Span('harbor.agent_to_verification'))
+        elif name == 'verification-start':
+            self.close()
+        elif name in ('cancel', 'end'):
+            self.__exit__(RuntimeError, RuntimeError('verification did not start'), None)
+
+
+def observe_trial(trial):
+    """Time the pinned single-step Trial's actual awaits, including recovery calls."""
+    from harborrl.profiling import profiled
+
+    for owner, method, stage in (
+        (trial, '_setup_agent_environment', 'harbor.environment.prepare'),
+        (trial, '_sync_agent_output', 'harbor.agent_output.sync'),
+        (trial, '_upload_role_logs', 'harbor.agent_logs.upload'),
+        (trial, '_collect_artifacts_phased', 'harbor.cleanup.artifact_recovery'),
+        (trial.agent_environment, 'stop', 'harbor.cleanup.environment_stop'),
+    ):
+        setattr(owner, method, profiled(stage)(getattr(owner, method)))
 
 
 def probe():
@@ -43,6 +68,15 @@ async def execute(request, emit, read_command):
             return await _execute(request, emit, read_command)
         finally:
             flush()
+
+
+def runner_agent(request, agent_gateway, sandbox):
+    agent = CLAUDE_CODE_HARNESS.adapter.agent_config(
+        request['profile'], agent_gateway, request['credential'], request['max_output_tokens'])
+    if sandbox is not None and sandbox['installation']:
+        agent['import_path'] = 'harborrl.harnesses.offline_claude:OfflineClaudeCode'
+        agent['kwargs']['installation'] = sandbox['installation']
+    return agent
 
 
 async def _execute(request, emit, read_command):
@@ -72,8 +106,6 @@ async def _execute(request, emit, read_command):
     if sandbox is not None:
         from harborrl.rollout.harbor_job.sandbox_config import environment_class
         agent_gateway = environment_class(sandbox).agent_gateway(sandbox, agent_gateway)
-    agent = CLAUDE_CODE_HARNESS.adapter.agent_config(
-        request['profile'], agent_gateway, request['credential'], request['max_output_tokens'])
     environment = {'type': 'docker', 'delete': True}
     if sandbox is not None:
         from harborrl.rollout.harbor_job.sandbox_config import task_binding
@@ -88,17 +120,17 @@ async def _execute(request, emit, read_command):
                                   'evidence_dir': str(root),
                                   'gateway_url': request['gateway_url'],
                                   'startup_dir': str(root.parents[2] / '.sandbox-startup')}}
-        if sandbox['installation']:
-            agent.pop('name')
-            agent['import_path'] = 'harborrl.harnesses.offline_claude:OfflineClaudeCode'
-            agent['kwargs']['installation'] = sandbox['installation']
+    observing = writer() is not None
+    verifier = {"disable": False, "override_timeout_sec": request["profile"]["verifier_timeout_sec"]}
+    if observing:
+        verifier['import_path'] = 'harborrl.rollout.harbor_job.runner_verifier:ObservedVerifier'
     config = TrialConfig.model_validate({
         "task": {"path": inspection["path"]},
         "trial_name": digest(identity.to_dict()), "trials_dir": str(root / "harbor"),
-        "agent": agent,
+        "agent": runner_agent(request, agent_gateway, sandbox),
         "environment": environment,
         **environment_timeouts(request['profile'], inspection['resources']),
-        "verifier": {"disable": False, "override_timeout_sec": request["profile"]["verifier_timeout_sec"]}})
+        "verifier": verifier})
     trial = await Trial.create(config)
     trial_id = str(trial.id)
     publish(root / "binding.json", {"identity": identity.to_dict(), "harbor_trial_id": trial_id})
@@ -107,8 +139,14 @@ async def _execute(request, emit, read_command):
         raise ValueError("expected run handshake before starting trial")
 
     timings = TrialTimings()
+    handoff = HandoffTiming()
+    if observing:
+        observe_trial(trial)
 
     async def event_hook(event):
+        if observing:
+            handoff.event(event.event.value)
+        timings.tool_hook(event)
         timings.event(event.event.value)
         timings.result(getattr(event, 'result', None))
         if sandbox is not None and event.event == TrialEvent.ENVIRONMENT_START:
@@ -120,12 +158,17 @@ async def _execute(request, emit, read_command):
         publish(root / "events" / (event.event.value + ".json"), record)
         emit(record)
 
+    hook_names = {event.value.lower().replace('-', '_') for event in TrialEvent}
+    if not {'tool_call_start', 'tool_call_end'} <= hook_names:
+        emit_event('harbor.capability', attributes={'capability': 'tool_call',
+                   'missing_reason': 'tool_execution_duration_not_exposed_by_harbor_hooks'})
     for event in TrialEvent:
         trial.add_hook(event, event_hook)
 
     async def run():
         try:
-            return await trial.run()
+            with handoff:
+                return await trial.run()
         finally:
             if sandbox is not None:
                 await trial.agent_environment.release_startup()
@@ -156,7 +199,6 @@ async def _execute(request, emit, read_command):
                   "result_path": str(trial.paths.result_path), "trial_dir": str(trial.paths.trial_dir),
                   "exception": result.exception_info.exception_type if result.exception_info else None}
         timings.result(result)
-        emit_event('harbor.capability', attributes={'missing_reason': 'tool_execution_duration_not_exposed_by_harbor_hooks'})
         publish(root / "terminal.json", record)
         emit(record)
     finally:

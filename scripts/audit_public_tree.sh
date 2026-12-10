@@ -14,19 +14,33 @@ parser = argparse.ArgumentParser(description="Audit public files and optional ne
 parser.add_argument("--history-base", help="Check every commit after this ancestor, including deleted documents.")
 args = parser.parse_args()
 
+public_guides = {
+    "docs/deployment.md", "docs/math-distill.md", "docs/sandbox-rollout.md",
+    "docs/profiling-completeness.md",
+}
 public_documents = {
+    *public_guides,
+    *("docs/zh/" + name.removeprefix("docs/") for name in public_guides),
     "CONTRIBUTING.md", "NOTICE.md", "README.md", "README_zh.md", "SECURITY.md",
     "configs/harbor_hub/public_compatibility_summary.md",
     "configs/harbor_hub/public_compatibility_summary_zh.md",
-    "docs/agents/environment-check.md", "docs/configuration-wizard.md",
-    "docs/deployment.md", "docs/math-distill.md", "docs/sandbox-rollout.md",
-    "docs/rollout-runtime-lifecycle.md", "docs/profiling-completeness.md",
-    "docs/train-inference-consistency.md", "docs/web-console.md",
+    "docs/README.md", "docs/zh/README.md",
+    "docs/configuration-wizard.md", "docs/web-console.md",
+    "docs/train-inference-consistency.md",
     "practices/h_cluster/README.md", "harborrl/webui/static/lucide-LICENSE.txt",
 }
 
+# These bilingual guides were published before their sections were consolidated.
+retired_guides = {
+    "agents/environment-check.md", "configuration-wizard.md", "web-console.md",
+    "rollout-runtime-lifecycle.md", "gpu-utilization.md", "train-inference-consistency.md",
+}
+historical_documents = public_documents | {
+    prefix + guide for prefix in ("docs/", "docs/zh/") for guide in retired_guides
+}
 
-def audit_documents(names, location):
+
+def audit_documents(names, location, allowed):
     for name in names:
         path = Path(name)
         if path.suffix.lower() not in {".md", ".rst", ".adoc", ".txt"}:
@@ -35,7 +49,7 @@ def audit_documents(names, location):
             path.parts[:3] == ("examples", "native", "tasks")
             and path.name == "instruction.md"
         )
-        if name not in public_documents and not task_instruction:
+        if name not in allowed and not task_instruction:
             raise SystemExit(f"document is not approved for publication ({location}): {name}")
 
 
@@ -46,7 +60,7 @@ files = subprocess.check_output(
 files = [Path(name) for name in files if name]
 if not files:
     raise SystemExit("tracked tree is empty")
-audit_documents([path.as_posix() for path in files], "index")
+audit_documents([path.as_posix() for path in files], "index", public_documents)
 
 if args.history_base:
     if subprocess.run(
@@ -61,7 +75,7 @@ if args.history_base:
         names = subprocess.check_output(
             ["git", "ls-tree", "-r", "--name-only", "-z", commit], text=True
         ).split("\0")
-        audit_documents([name for name in names if name], commit[:12])
+        audit_documents([name for name in names if name], commit[:12], historical_documents)
     print(f"public document history audit passed: {len(commits)} new commits")
 
 forbidden_directories = {"backends", "benchmarks", "deploy", "runs", "tools"}

@@ -1,182 +1,55 @@
-# HarborRL continuous profiling
+# Profile runs and check log probabilities
 
-HarborRL profiling is a framework capability: once it is enabled in a training config, every rollout writes structured events, live per-rollout summaries, final run summaries, and optional diagnostic traces. It is not a one-off wrapper around a training command.
+[简体中文](zh/profiling-completeness.md) · [Guide index](README.md)
 
-The implementation targets the current Slime v0.3.2 integration and Harbor v0.23.0 runtime. It extends HarborRL at its supported hook and actor-factory boundaries, rather than modifying the vendored upstream checkouts.
-
-## Enabling profiling
-
-Native and math training configs accept a `profiling` section. The normal low-overhead mode is the default:
-
-```yaml
-profiling:
-  mode: metrics
-  rank_scope: representative
-  emit:
-    jsonl: true
-    wandb: true
-    tensorboard: false
-  trace:
-    rollouts: []
-    pytorch: false
-    sglang: false
-  memory:
-    snapshot_rollouts: []
-    recorder: torch
-  resource_sampler:
-    interval_sec: 10
-```
-
-Commands that support config overrides can change one field:
-
-```bash
-harborrl train CONFIG --set profiling.mode=off
-harborrl train CONFIG --set profiling.mode=detailed \
-  --set profiling.trace.rollouts=[10,11] \
-  --set profiling.trace.pytorch=true
-```
-
-The values are:
-
-- `mode: off`: no event writers and no training-loop changes.
-- `mode: metrics`: continuous host-side stage timing, request metrics, resource summaries, JSONL, and live aggregation. This is the default for Native and text-math training.
-- `mode: detailed`: everything in `metrics`, plus scheduled PyTorch/SGLang traces and memory snapshots for explicitly selected rollout IDs.
-
-`rank_scope: representative` records worker timing for global rank 0. `rank_scope: all` records worker timing for every rank. Representative mode matches the launcher's current pipeline-parallel configuration, where global rank 0 is the meaningful host-side representative. All-rank mode increases event volume and should be used deliberately.
-
-Standalone processes without an explicit configuration read `HARBORRL_PROFILING`; the ambient default is `off`. The launcher and runtime config propagate validated settings to Ray workers, rollout services, Gateway shards, Harbor Runner requests, and Hub rollout executors.
-
-## Output layout
-
-All output is relative to the run directory:
-
-```text
-RUN_DIR/
-  profile/
-    config.json
-    events/*.jsonl
-    rollouts/000000.json
-    rollouts/000001.json
-    summary.json
-    index.json
-    tensorboard/
-    torch/
-    sglang/
-    memory/
-```
-
-Each process writes its own JSONL journal, keyed by root, role, rank, PID, and session. This avoids multi-process file contention. The aggregator only reads completed newline-terminated records, so a crash or partial final line does not corrupt earlier summaries.
-
-The event schema is:
-
-```json
-{
-  "schema_version": "harborrl-profile-event-v1",
-  "event_id": "unique-id",
-  "time_utc": "2026-11-30T00:00:00.000000+00:00",
-  "monotonic_time": 123.456,
-  "process": {"role": "actor", "rank": 0, "pid": 123, "worker": "host", "session": "session-id"},
-  "context": {"rollout_id": 3, "group_id": "group-0", "attempt_id": "..."},
-  "stage": "training.total",
-  "state": "begin | end | error | sample",
-  "span_id": "...",
-  "parent_span_id": "...",
-  "duration_sec": 1.25,
-  "attributes": {"microbatch_count": 4}
-}
-```
-
-Only finite scalar attributes and a small allowlist of diagnostic strings are persisted. Prompts, responses, credentials, URLs, and SDK exception text are not written.
-
-## Stage coverage
-
-| Area | Stages |
-|---|---|
-| Driver | `iteration`, `iteration.rollout`, `iteration.train`, `iteration.checkpoint`, `iteration.weight_sync`, `iteration.offload_train`, `iteration.eval`, `startup.models`, `shutdown.rollout` |
-| Actor | `startup.actor`, `training.total`, `training.data_preprocess`, `training.log_probs`, `training.forward`, `training.backward`, `training.forward_backward`, `training.optimizer`, `training.optimizer_step`, `training.weight_sync`, `training.checkpoint`, `training.offload`, `training.onload` |
-| Native rollout | rollout data fetch, policy lock, generation, runner execution, export, retry, attempt, and batch conversion stages |
-| Text math | generation batch, semaphore admission, request e2e, verification, teacher/PRM scoring, DAPO refill, conversion, and export |
-| Gateway | request scope, tokenization, decode validation, SGLang request timing, prefix-cache and token metrics when the engine returns them |
-| Harbor Runner | `environment-start`, `agent-start`, `agent-end`, `verification-start`, terminal result phases, reconciliation, session audit, and cleanup |
-| Services | rollout service queue/running/failure timing, Gateway shard queue/started/completed, runner retry and backoff |
-| Reliability | generation journal, rerun reservation, reward artifact audit, sandbox lifecycle, checkpoint retention, evidence materialization |
-| Resources | periodic RSS/CPU/disk sampling and optional `nvidia-smi`; actor CUDA allocated/reserved/peak after training |
-
-Histogram fields are count, sum, min, mean, p50, p90, p95, p99, and max. The quantiles use a sparse logarithmic representation and are approximate upper bounds, not exact order statistics.
+Native and math configurations default to `profiling.mode: metrics`. Process-local JSONL journals capture host-side spans without requiring a GPU trace for every iteration. `off` disables the writers. Use `detailed` for selected zero-based rollout IDs when a stage needs closer inspection.
 
 ## Inspecting a run
 
-The CLI has no GPU or Slime dependency:
-
 ```bash
-harborrl profile inspect RUN_DIR
-harborrl profile watch RUN_DIR --interval 2
-harborrl profile watch RUN_DIR --once
-harborrl profile export RUN_DIR --format csv --output profile.csv
+harborrl profile watch "$RUN_DIR" --once
+harborrl profile inspect "$RUN_DIR"
+harborrl profile export "$RUN_DIR" --format csv --output "$CSV"
 ```
 
-`inspect` scans once and exits nonzero if invalid events are detected. `watch` rescans incrementally. `export --format csv` writes one row per rollout stage:
-
-```text
-rollout_id,status,wall_sec,stage,count,worker_sec,p95_sec,max_sec
-```
-
-The Web console Jobs API reads `profile/index.json` and exposes the latest profile rows in the job detail response. The console only reads these files and does not affect the training lifecycle.
+Watch shows the latest processed scheduler sample and count. Offline inspect rebuilds the full sampled timeline from `events/` in a run or extracted profile directory. Follow the driver from rollout through training, weight sync and checkpoint. A completed save call measures the driver boundary. Asynchronous storage needs its own durability evidence.
 
 ## Timing semantics
 
-The summary distinguishes wall time and worker time:
+Use driver spans for stage wall time. Scheduler TTFT starts at request receipt, prefill spans forward start to prefill completion, and decode spans first to last accepted token. End-to-end throughput includes queueing. Missing or unordered timestamps leave the affected metric absent.
 
-- `wall_sec` is the explicit driver `iteration` duration from rollout generation through the final periodic action.
-- `accounted_wall_sec` is the union of immediate driver-child intervals, such as rollout, train, checkpoint, and weight sync. Overlapping child phases are counted once.
-- `unattributed_sec` is the non-overlapping remainder of the driver iteration.
-- Stage distributions are worker or process elapsed time. They may overlap, run concurrently, and occur on multiple ranks, so they must not be summed to wall time.
-- The same rule applies to per-rank distributions.
+Install HarborRL in the SGLang environment and include `harborrl_profile` if selecting plugins with `SGLANG_PLUGINS`. Set `engine_sampler.interval_sec` under `profiling` to sample scheduler decisions (zero disables sampling). Read queue and running batch by shard, PID and rank. Shards may overlap. Install `nvidia-ml-py` in each sampler environment. PID-filtered NVML samples integrate consecutive device timestamps at most two seconds apart. `resource_sampler.interval_sec` controls cadence (zero disables it).
 
-This prevents double-counting when a critic and actor train concurrently or when a service emits child spans from multiple workers.
+Check `continuous.missing`, dropped events and clock calibration before comparing hosts. Without fresh calibration, use local monotonic order.
+
+<a id="gpu-waits"></a>
+
+## Locate GPU waits on the critical path
+
+The trajectory stays active while it waits for tools, verification or the environment, and at that moment there may be no inference request in flight. An in-flight request only means the backend call has not completed; it can include queuing or transport, and does not mean a GPU kernel is executing. Only a device observation can attribute GPU activity.
+
+1. Compare rollout wall time with environment setup, agent turns, verification, cleanup and training. Use overlapping worker spans to locate stragglers. Adding their durations gives worker time and can exceed the stage wall time.
+2. During generation, align scheduler receipt, forward start, prefill completion and first/last token with sampled batch size and queue depth on the same engine. A waiting queue alongside a busy serving process warrants a different investigation from an empty queue during environment setup.
+3. Compare `busy_process_sec` with `covered_process_sec` for one host, role and physical device. Overlapping PIDs accumulate process-seconds. Keep node-wide GPU load separate. A first sample, a long gap or an invisible PID gives no covered interval. Only an observed idle interval supports zero activity.
+
+### Test one change
+
+Hold task order, policy, token and turn budgets fixed. Change a single factor such as worker concurrency, then compare the same stage, admitted training tokens and sampling coverage. Keep rejected groups in the timeline. Confirmed generation rejections report the field and reason to the coordinator. Time that notification separately from replacement and cleanup. The notice identifies the attempt, response and reason code. A rejected output stays in diagnostic evidence and cannot become a training sample or transport retry, even if evidence writing fails. Partial groups remain ineligible for training.
 
 ## Detailed traces
 
-Detailed mode uses explicit rollout IDs. IDs are Slime rollout IDs, are zero-based, and can be nonconsecutive; resumed runs can select only the rollouts that will execute.
+Select rollout IDs in `profiling.trace.rollouts` and enable `trace.pytorch` or `trace.sglang` under `profiling`. Use `memory.snapshot_rollouts` for selected memory snapshots. Bounded writers can drop events under pressure. Capture and flush errors are diagnostic and preserve the original training exception.
 
-- `trace.pytorch` captures CPU/CUDA activity with `torch.profiler` only on selected actor windows.
-- `trace.sglang` starts and stops SGLang profiling only on selected driver rollout windows.
-- `memory.snapshot_rollouts` captures Torch memory history or Memray snapshots for selected windows.
+<a id="logprob-consistency"></a>
 
-The profile entrypoint disables Slime's own automatic profiler switches to avoid duplicate trace files and duplicate capture state. Its training loop is a version-locked mirror of the upstream synchronous v0.3.2 loop with explicit iteration spans. The actor is installed through Slime's supported `actor_cls` factory so instrumentation is present inside Ray actors.
+## Check training and inference log probabilities
 
-Trace start/stop failures are diagnostic and do not invalidate training data. The original training exception is preserved if profiling cleanup also fails.
+Compare the same response tokens at identical prefixes before the optimizer update. Compare observed behavior `q` with the frozen trainer `p0` for backend drift, and the current trainer with `p0` for optimization drift. These sampled-token measurements leave the native loss unchanged.
 
-## Failure behavior
+`consistency.mode` defaults to `off`. Use `--set consistency.mode=audit` on native runs to record numerical violations. `enforce` requires an explicit `max_abs_delta` and rejects out-of-bounds data before admission. Calibrate on the intended precision, model, kernels and parallel layout. Invalid or missing structural evidence rejects in both modes.
 
-- Event writes are asynchronous and bounded. Writer failures, disk pressure, and queue overflow log warnings and increment dropped-event counters; they never change training semantics.
-- Aggregation is incremental and atomic. A malformed final partial line is ignored until completed by another flush.
-- Terminal spans flush their process journal. The driver runs a live aggregator every two seconds and performs a final flush at shutdown.
-- Failed attempts, cancelled groups, service failures, and cleanup paths emit their own events, so failures remain visible in `profile/rollouts`.
+### Native Megatron / SGLang
 
-## Known capability boundaries
+Use dense models, synchronous full NCCL sync, PP=CP=1, TP/DP as needed, temperature and top-p of 1 and disabled top-k. Critic, old-actor queues, MoE, release-train and routing replay are unsupported. After every weight sync, including the last, each engine must pass the same fixed-token probe for that policy version. Real rollout batches additionally bind tokens, masks, policy, tokenizer, template and requested sampling digest.
 
-- Actor timing is host elapsed time. It includes enqueue and synchronization as visible to Python, but it is not a CUDA kernel or NCCL operation breakdown.
-- `rank_scope: all` reports host timing for all ranks; kernel-level rank skew still requires the scheduled PyTorch trace.
-- SGLang queue, decode, and prefix-cache values are emitted only when the engine returns them in request metadata. Missing values are recorded as capability events rather than approximated as zero.
-- Harbor v0.23.0 does not emit an `environment-end` hook. The final environment duration is closed from the terminal trial result.
-- Exact tool execution duration is not available from the current Gateway trace contract. Tool calls are counted, but durations are not guessed.
-- GPU resource samples are node-level when collected through `nvidia-smi`; they include GPUs visible to the node, not only the actor's assigned device.
-- CUDA peak memory in `resource.actor` is cumulative for the process rather than reset per rollout.
-
-No live GPU/SGLang training run was available during development. Validation covered the event contract, aggregation, actor installation, driver loop, trace lifecycle, config propagation, failure handling, Web API, and the existing CPU test suite. A production GPU run should confirm trace file size and capture overhead for the selected rollout windows.
-
-## Implementation map
-
-- `harborrl/profiling/config.py`: validation, defaults, nested overrides, and environment serialization.
-- `harborrl/profiling/events.py`: process-local journals, `Span`, context propagation, decorators, and flush behavior.
-- `harborrl/profiling/metrics.py`: bounded sparse distributions.
-- `harborrl/profiling/aggregate.py`: incremental aggregation, atomic output, live summary thread.
-- `harborrl/profiling/cli.py`: `inspect`, `watch`, and `export`.
-- `harborrl/profiling/resources.py`: CPU, disk, RSS, and optional GPU sampling.
-- `harborrl/profiling/sinks.py`: Slime metric/timer mirror while preserving upstream W&B and TensorBoard sinks.
-- `harborrl/profiling/inference.py`: SGLang metadata, `Sample.trace`, token counts, and missing-capability reporting.
-- `harborrl/profiling/detailed.py`: scheduled PyTorch, SGLang, and memory captures.
-- `harborrl/profiling/harbor.py`: Harbor v0.23.0 hook and result timing normalization.
-- `harborrl/backends/slime_v032/profile_actor.py`: Ray actor mixin and training-boundary instrumentation.
-- `harborrl/platform/profile_train.py`: profile-enabled synchronous training loop and launcher entrypoint.
+The parser text must match the visible decoding of all generation IDs. Only the exact terminal stop declared by the request and reported matched by SGLang may be omitted. Inspect per-batch and sync reports in `consistency/`. The [math backend](math-distill.md) teacher-forces a frozen batch before backward and retains its own `training.behavior_tolerance` gate.

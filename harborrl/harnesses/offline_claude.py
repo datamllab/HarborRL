@@ -15,7 +15,18 @@ def binary_checksum(binary):
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
-class OfflineClaudeCode(ClaudeCode):
+class TokenOnlyClaudeCode(ClaudeCode):
+    """Keep Harbor's token accounting and leave monetary metrics unset."""
+
+    def _estimate_step_costs(self, steps):
+        # Harbor invokes this hook for every trajectory, before reading the CLI total.
+        return None
+
+    def _parse_total_cost_from_stream_json(self):
+        return None
+
+
+class OfflineClaudeCode(TokenOnlyClaudeCode):
     def __init__(self, *args, installation, **kwargs):
         self.installation = installation
         super().__init__(*args, **kwargs)

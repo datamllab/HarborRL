@@ -8,7 +8,8 @@ import threading
 from collections import defaultdict
 from pathlib import Path
 
-from .events import SCHEMA
+from .continuous import ContinuousSummary
+from .events import READABLE_SCHEMAS
 from .metrics import Distribution
 
 
@@ -46,6 +47,10 @@ class RolloutSummary:
         self.intervals = []
         self.receipts = set()
         self.capabilities = {}
+        self.turns = []
+        self.checkpoint = None
+        self.tools = {}
+        self.throughput_flags = 0
 
     def add(self, event):
         state, stage = event["state"], event["stage"]
@@ -65,6 +70,18 @@ class RolloutSummary:
             if type(value) in (int, float):
                 self.metrics[f"{stage}/{name}"].add(value)
         attributes = event.get('attributes', {})
+        if stage == "inference.turn_tokens":
+            self.turns.append({**event["context"], **attributes})
+        if stage == "inference.metrics" and attributes.get("decode_throughput_suspect"):
+            self.throughput_flags += 1
+        if stage == "iteration.checkpoint":
+            self.checkpoint = {**attributes, "status": {"end": "completed", "error": "failed"}.get(state, attributes.get("status", state))}
+        if stage in ("harbor.tool_call", "harbor.tool_result") and span_id:
+            tool = self.tools.setdefault(span_id, {})
+            if stage == "harbor.tool_call" or "start_unix_sec" not in tool:
+                tool.update({**attributes, "state": state, "duration_sec": duration})
+            elif duration is not None:
+                tool["reported_duration_sec"] = duration
         if 'missing_reason' in attributes or attributes.get('status') == 'unavailable':
             self.capabilities[stage + '/' + attributes.get('capability', 'coverage')] = attributes
         if stage == "iteration" and state in ("end", "error"):
@@ -88,7 +105,7 @@ class RolloutSummary:
                     "iteration.weight_sync", "iteration.checkpoint", "inference.request")
         tokens = self.metrics.get('inference.metrics/output_token_count')
         accepted = self.metrics.get('rollout.metrics/native_response_tokens') or self.metrics.get('rollout.metrics/math_response_tokens')
-        return {"schema_version": "harborrl-profile-rollout-v1", "rollout_id": self.rollout_id,
+        return {"schema_version": "harborrl-profile-rollout-v2", "rollout_id": self.rollout_id,
                 "status": ("failed" if self.iteration["state"] == "error" else "completed") if self.iteration else "running",
                 "wall_sec": wall, "accounted_wall_sec": accounted,
                 "unattributed_sec": max(0, wall - accounted) if wall is not None else None,
@@ -97,16 +114,21 @@ class RolloutSummary:
                 "stages": {key: value.summary() for key, value in self.stages.items()},
                 "metrics": {key: value.summary() for key, value in self.metrics.items()},
                 "ranks": {key: value.summary() for key, value in self.ranks.items()},
-                "capabilities": self.capabilities,
+                "capabilities": self.capabilities, "turn_tokens": self.turns, "tool_calls": self.tools,
+                "suspect_decode_throughput_count": self.throughput_flags, "checkpoint": self.checkpoint,
                 "generated_tokens_per_sec": tokens.total / wall if tokens and wall else None,
                 "accepted_tokens_per_sec": accepted.total / wall if accepted and wall else None,
-                "missing": {key: "not_observed_or_not_scheduled" for key in required if key not in self.stages},
+                "missing": {key: "not_observed_or_not_scheduled" for key in required if key not in self.stages
+                            and not (key == "iteration.checkpoint" and self.checkpoint)},
                 "duration_semantics": "stage sums are worker time; only driver child interval union accounts wall time"}
 
 
 class Aggregator:
-    def __init__(self, root):
+    def __init__(self, root, *, full_timeline=True):
+        self.continuous = ContinuousSummary(full_timeline)
+        self.full_timeline = full_timeline
         self.root = Path(root)
+        self.profile_dir = self.root if (self.root / "events").is_dir() and not (self.root / "profile").is_dir() else self.root / "profile"
         self.offsets = {}
         self.rollouts = {}
         self.invalid = 0
@@ -118,7 +140,7 @@ class Aggregator:
         self.lock = threading.RLock()
 
     def scan(self):
-        for path in sorted((self.root / "profile/events").glob("*.jsonl")):
+        for path in sorted((self.profile_dir / "events").glob("*.jsonl")):
             offset = self.offsets.get(path, 0)
             if path.stat().st_size < offset:
                 self.invalid += 1
@@ -132,7 +154,7 @@ class Aggregator:
                     self.offsets[path] = stream.tell()
                     try:
                         event = json.loads(line)
-                        if (event["schema_version"] != SCHEMA or not isinstance(event["context"], dict)
+                        if (event["schema_version"] not in READABLE_SCHEMAS or not isinstance(event["context"], dict)
                                 or event["state"] not in ("begin", "end", "sample", "error")
                                 or not isinstance(event["process"]["session"], str)):
                             raise ValueError("invalid event")
@@ -140,6 +162,7 @@ class Aggregator:
                         if duration is not None and (type(duration) not in (float, int)
                                                     or not math.isfinite(duration) or duration < 0):
                             raise ValueError("invalid duration")
+                        self.continuous.add(event)
                         self.events += 1
                         self.dropped[event["process"]["session"]] = event.get("writer_dropped_events", 0)
                         rollout_id = event["context"].get("rollout_id")
@@ -161,7 +184,8 @@ class Aggregator:
         return self.summary()
 
     def summary(self):
-        return {"schema_version": "harborrl-profile-summary-v1", "event_count": self.events,
+        return {"schema_version": "harborrl-profile-summary-v2", "continuous": self.continuous.summary(self.full_timeline),
+                "event_count": self.events,
                 "invalid_events": self.invalid, "dropped_events": sum(self.dropped.values()),
                 "rollouts": [self.rollouts[key].summary() for key in sorted(self.rollouts)],
                 "startup": {key: value.summary() for key, value in self.general.items()},
@@ -171,10 +195,10 @@ class Aggregator:
         result = self.scan()
         for rollout in result["rollouts"]:
             if rollout['rollout_id'] in self.dirty:
-                atomic_json(self.root / "profile/rollouts" / f"{rollout['rollout_id']:06d}.json", rollout)
+                atomic_json(self.profile_dir / "rollouts" / f"{rollout['rollout_id']:06d}.json", rollout)
         self.dirty.clear()
-        atomic_json(self.root / "profile/summary.json", result)
-        atomic_json(self.root / "profile/index.json", {
+        atomic_json(self.profile_dir / "summary.json", result)
+        atomic_json(self.profile_dir / "index.json", {
             **{key: value for key, value in result.items() if key != "rollouts"},
             "rollouts": [{key: row[key] for key in ("rollout_id", "status", "wall_sec", "failed_spans")}
                          for row in result["rollouts"]]})
@@ -183,7 +207,7 @@ class Aggregator:
 
 class LiveAggregator:
     def __init__(self, root, interval=2):
-        self.aggregator = Aggregator(root)
+        self.aggregator = Aggregator(root, full_timeline=False)
         self.interval = interval
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True, name="harborrl-profile-summary")

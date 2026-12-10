@@ -10,7 +10,8 @@ DEFAULTS = {
     "emit": {"jsonl": True, "wandb": True, "tensorboard": False},
     "trace": {"rollouts": [], "pytorch": False, "sglang": False},
     "memory": {"snapshot_rollouts": [], "recorder": "torch"},
-    "resource_sampler": {"interval_sec": 10},
+    "engine_sampler": {"interval_sec": 1},
+    "resource_sampler": {"interval_sec": 1},
 }
 
 
@@ -43,9 +44,10 @@ def validate(value=None):
         result[group][key] = sorted(values)
     if result["memory"]["recorder"] not in ("torch", "memray"):
         raise ValueError("profiling.memory.recorder must be torch or memray")
-    interval = result["resource_sampler"]["interval_sec"]
-    if type(interval) not in (int, float) or not math.isfinite(interval) or interval < 0:
-        raise ValueError("profiling.resource_sampler.interval_sec must be finite and nonnegative")
+    for group in ("resource_sampler", "engine_sampler"):
+        interval = result[group]["interval_sec"]
+        if type(interval) not in (int, float) or not math.isfinite(interval) or interval < 0:
+            raise ValueError(f"profiling.{group}.interval_sec must be finite and nonnegative")
     if result["mode"] != "off" and not result["emit"]["jsonl"]:
         raise ValueError("profiling.emit.jsonl is required for live summaries")
     if result["mode"] != "detailed" and (result["trace"]["pytorch"] or result["trace"]["sglang"]

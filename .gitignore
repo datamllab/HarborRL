@@ -38,6 +38,9 @@ docs/*
 !docs/sandbox-rollout.md
 !docs/profiling-completeness.md
 !docs/README.md
+!docs/configuration-wizard.md
+!docs/web-console.md
+!docs/train-inference-consistency.md
 !docs/zh/
 docs/zh/*
 !docs/zh/README.md

@@ -25,6 +25,8 @@ public_documents = {
     "configs/harbor_hub/public_compatibility_summary.md",
     "configs/harbor_hub/public_compatibility_summary_zh.md",
     "docs/README.md", "docs/zh/README.md",
+    "docs/configuration-wizard.md", "docs/web-console.md",
+    "docs/train-inference-consistency.md",
     "practices/h_cluster/README.md", "harborrl/webui/static/lucide-LICENSE.txt",
 }
 

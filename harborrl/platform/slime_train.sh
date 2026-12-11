@@ -34,14 +34,6 @@ for value in "${NUM_GPUS}" "${ACTOR_GPUS}" "${ROLLOUT_GPUS}" "${TP_SIZE}" "${ROL
 done
 (( ACTOR_GPUS % TP_SIZE == 0 )) || die "ACTOR_GPUS must be divisible by TP_SIZE"
 (( ROLLOUT_GPUS % ROLLOUT_NUM_GPUS_PER_ENGINE == 0 )) || die "ROLLOUT_GPUS must be divisible by ROLLOUT_NUM_GPUS_PER_ENGINE"
-if [[ "${HARBORRL_GPU_LAYOUT:-split}" == "split" ]]; then
-  (( ACTOR_GPUS + ROLLOUT_GPUS <= NUM_GPUS )) || die "split layout exceeds the GPU budget"
-elif [[ "${HARBORRL_GPU_LAYOUT:-split}" == "colocate" ]]; then
-  (( ACTOR_GPUS == ROLLOUT_GPUS && ROLLOUT_GPUS == NUM_GPUS )) || die "colocate requires equal actor/rollout/total GPUs"
-else
-  die "unknown HARBORRL_GPU_LAYOUT: ${HARBORRL_GPU_LAYOUT}"
-fi
-
 RUN_DIR="${RUN_DIR:?RUN_DIR required}"
 CKPT_ROOT="${CKPT_ROOT:-${RUN_DIR}/checkpoints}"
 ROLLOUT_PROMPT_DATA="${ROLLOUT_PROMPT_DATA:?ROLLOUT_PROMPT_DATA required}"
@@ -145,6 +137,10 @@ PARALLEL_ARGS=(
   --no-gradient-accumulation-fusion
 )
 
+if [[ "${HARBORRL_GPU_LAYOUT:-split}" == "colocate" ]]; then
+  PARALLEL_ARGS+=(--colocate)
+fi
+
 CUSTOM_ARGS=(
   --rollout-function-path harborrl.backends.slime_v032.rollout.generate_rollout
   --custom-convert-samples-to-train-data-path harborrl.backends.slime_v032.converter.convert_samples_to_train_data
@@ -208,6 +204,7 @@ TRAIN_ARGS=(
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 TRAIN_PYTHON="${TRAIN_PYTHON:-python3}"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+"${TRAIN_PYTHON}" -m harborrl.backends.slime_v032.placement "${TRAIN_ARGS[@]}"
 ENTRY=("${SLIME_DIR}/train.py")
 if [[ "${HARBORRL_PROFILING_MODE:-off}" != "off" ]]; then
   ENTRY=(-m harborrl.platform.profile_train)

@@ -2,12 +2,6 @@
 import hashlib
 
 import torch
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    Qwen2Config,
-    Qwen2ForCausalLM,
-)
 
 from harborrl.trajectories.native import digest
 
@@ -29,6 +23,8 @@ class ByteTokenizer:
 
 class LocalTokenizer:
     def __init__(self, checkpoint):
+        from transformers import AutoTokenizer
+
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True, trust_remote_code=False)
         self.eos_token_id = self.tokenizer.eos_token_id
         self.pad_token_id = self.tokenizer.pad_token_id
@@ -57,6 +53,8 @@ def load_student(config, device, *, teacher=False):
     spec = config["teacher"] if teacher else config["student"]
     torch.manual_seed(config["training"]["seed"] + int(teacher))
     if spec["kind"] == "tiny_qwen":
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+
         dimensions = config["student"]
         model = Qwen2ForCausalLM(Qwen2Config(vocab_size=259, hidden_size=dimensions["hidden_size"],
             intermediate_size=dimensions["hidden_size"] * 2, num_hidden_layers=dimensions["layers"],
@@ -66,6 +64,8 @@ def load_student(config, device, *, teacher=False):
             _attn_implementation="eager"))
         tokenizer = ByteTokenizer()
     else:
+        from transformers import AutoModelForCausalLM
+
         tokenizer = LocalTokenizer(spec["checkpoint"])
         model = AutoModelForCausalLM.from_pretrained(spec["checkpoint"], local_files_only=True,
                                                     trust_remote_code=False, torch_dtype=torch.float32,
@@ -80,12 +80,28 @@ def load_student(config, device, *, teacher=False):
     return model, tokenizer
 
 
-def parameter_digest(model):
-    value = hashlib.sha256()
+def parameter_digests(model, *, include_trainable=True):
+    """Preserve state_dict order and aliases for checkpoints, count tied trainable weights once."""
+    names = {name for name, p in model.named_parameters() if p.requires_grad} if include_trainable else set()
+    state, trainable = hashlib.sha256(), hashlib.sha256()
     for name, tensor in model.state_dict().items():
-        value.update(name.encode())
-        value.update(tensor.detach().cpu().contiguous().numpy().tobytes())
-    return value.hexdigest()
+        key = name.encode()
+        data = tensor.detach().cpu().contiguous().numpy()
+        state.update(key)
+        state.update(data)
+        if name in names:
+            trainable.update(key)
+            trainable.update(data)
+            names.remove(name)
+        del data
+    if names:
+        raise ValueError("Model state omits trainable parameters")
+    return state.hexdigest(), trainable.hexdigest() if include_trainable else None
+
+
+def parameter_digest(model, *, trainable_only=False):
+    state, trainable = parameter_digests(model, include_trainable=trainable_only)
+    return trainable if trainable_only else state
 
 
 def response_logprobs(model, prompts, responses, pad_id):

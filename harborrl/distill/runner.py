@@ -15,7 +15,7 @@ from harborrl.trajectories.native import digest, publish
 from .config import load
 from .contract import score_request, validate_row
 from .data import load_tasks, verify
-from .models import generate, load_student, parameter_digest, response_logprobs
+from .models import generate, load_student, parameter_digest, parameter_digests, response_logprobs
 from .scoring import FakeTeacher, ModelTeacher, probe_teacher, process_rewards
 
 
@@ -39,7 +39,7 @@ def pad(values, length, device):
                         else torch.tensor([*value, *([0] * (length - len(value)))], device=device) for value in values])
 
 
-def optimize(model, optimizer, rows, config, tokenizer, world):
+def optimize(model, optimizer, rows, config, tokenizer, world, *, trainable_before=None):
     """Equal-size rank shards; mean per trajectory, then mean over global batch."""
     device = next(model.parameters()).device
     local_count = len(rows)
@@ -76,9 +76,19 @@ def optimize(model, optimizer, rows, config, tokenizer, world):
             if parameter.grad is not None:
                 dist.all_reduce(parameter.grad)
                 parameter.grad.div_(world)
-    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config["training"]["max_grad_norm"], error_if_nonfinite=True)
+    update = optimizer_step(model, optimizer, config["training"]["max_grad_norm"], trainable_before=trainable_before)
+    return {"loss": loss_sum, "max_behavior_error": maximum_error, **update}
+
+
+def optimizer_step(model, optimizer, max_grad_norm, *, trainable_before=None):
+    norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm, error_if_nonfinite=True))
+    # Plain AdamW, no scaler or skipped-step wrapper. A normal return alone can be a no-op.
+    before = trainable_before if trainable_before is not None else parameter_digest(model, trainable_only=True)
     optimizer.step()
-    return {"loss": loss_sum, "gradient_norm": float(norm), "max_behavior_error": maximum_error}
+    version, after = parameter_digests(model)
+    return {"gradient_norm": norm, "optimizer_step_succeeded": True, "updated_version": version,
+            "trainable_digest_before": before, "trainable_digest_after": after,
+            "parameter_changed": before != after, "effective_update": norm > 0 and before != after}
 
 
 def train(config, *, allow_synthetic=False, resume=None):
@@ -112,11 +122,13 @@ def train(config, *, allow_synthetic=False, resume=None):
             model.load_state_dict(checkpoint["model"])
             optimizer.load_state_dict(checkpoint["optimizer"])
             start = checkpoint["step"]
-            if parameter_digest(model) != checkpoint["parameter_digest"]:
-                raise ValueError("Checkpoint parameter digest mismatch")
+            expected_digest = checkpoint["parameter_digest"]
+            del checkpoint
         if start >= config["training"]["steps"]:
             raise ValueError("training.steps must exceed resumed completed steps")
-        initial = parameter_digest(model)
+        initial, trainable_before = parameter_digests(model)
+        if resume and initial != expected_digest:
+            raise ValueError("Checkpoint parameter digest mismatch")
         teacher = None
         if config["teacher"]["kind"] != "none":
             teacher = (FakeTeacher(identity, config["sampling"]["max_context"]) if config["teacher"]["kind"] == "fake"
@@ -129,12 +141,13 @@ def train(config, *, allow_synthetic=False, resume=None):
                 "device": str(device), "world_size": world, "identity": identity, "parameter_count": sum(p.numel() for p in model.parameters()),
                 "initial_parameter_digest": initial, "resume": str(resume) if resume else None,
                 "synthetic_allowed": allow_synthetic, "method": config["method"], "signature": signature,
+                "student_kind": config["student"]["kind"], "teacher_kind": config["teacher"]["kind"],
                 "teacher_evidence": teacher.evidence_kind if teacher else None, "tasks_digest": digest(tasks)})
         metrics = []
         local_count = config["training"]["batch_size"] // world
         for step in range(start, config["training"]["steps"]):
             begin = time.monotonic()
-            version = parameter_digest(model)
+            version = metrics[-1]["updated_version"] if metrics else initial
             rows = []
             for index in range(rank * local_count, (rank + 1) * local_count):
                 task = selected[(step * config["training"]["batch_size"] + index) % len(selected)]
@@ -162,12 +175,14 @@ def train(config, *, allow_synthetic=False, resume=None):
                 rows.append(row)
             if world > 1:
                 dist.barrier()
-            result = optimize(model, optimizer, rows, config, tokenizer, world)
-            after = parameter_digest(model)
+            # Only AdamW writes student weights. Rollout and backward leave them unchanged.
+            result = optimize(model, optimizer, rows, config, tokenizer, world, trainable_before=trainable_before)
+            trainable_before = result["trainable_digest_after"]
+            after = result["updated_version"]
             if teacher and not teacher.unchanged():
                 raise ValueError("Teacher changed or received gradients")
-            result.update(step=step + 1, rank=rank, student_behavior_version=version, updated_version=after,
-                          parameter_changed=after != version, teacher_unchanged=True,
+            result.update(step=step + 1, rank=rank, student_behavior_version=version,
+                          teacher_unchanged=True,
                           tokens=sum(len(r["response_ids"]) for r in rows), seconds=time.monotonic() - begin,
                           verification_counts={status: sum(r["verification"]["status"] == status for r in rows)
                               for status in ("correct", "incorrect", "unparseable", "unsupported")})
@@ -185,9 +200,13 @@ def train(config, *, allow_synthetic=False, resume=None):
                 if len(set(versions)) != 1:
                     raise ValueError("Data-parallel ranks diverged")
         if rank == 0:
+            effective = [m["step"] for m in metrics if m["effective_update"]]
             summary = {"status": "completed", "completed_steps": config["training"]["steps"], "resumed_step": start,
-                       "initial_parameter_digest": initial, "final_parameter_digest": parameter_digest(model),
-                       "parameter_changed": initial != parameter_digest(model), "teacher_unchanged": True,
+                       "initial_parameter_digest": initial, "final_parameter_digest": metrics[-1]["updated_version"],
+                       "parameter_changed": metrics[0]["trainable_digest_before"] != metrics[-1]["trainable_digest_after"],
+                       "optimizer_steps": sum(m["optimizer_step_succeeded"] for m in metrics),
+                       "effective_update_steps": len(effective), "first_effective_step": effective[0] if effective else None,
+                       "teacher_unchanged": True,
                        "world_size": world, "method": config["method"], "capability_improvement": "not_evaluated",
                        "synthetic_allowed": allow_synthetic, "nonzero_gradient_steps": sum(m["gradient_norm"] > 0 for m in metrics)}
             publish(root / "summary.json", summary)
@@ -201,11 +220,14 @@ def evaluate(config, checkpoint, *, split=None):
     torch.set_num_threads(1)
     tasks = load_tasks(config["tasks"]["path"])
     model, tokenizer = load_student(config, torch.device(config["deployment"]["device"]))
-    state = torch.load(checkpoint, map_location=next(model.parameters()).device, weights_only=True)
+    # Evaluation needs only the model, not a second copy of AdamW state on the device.
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if state["signature"] != training_signature(config, digest(tasks)) or state["identity"] != tokenizer.identity():
         raise ValueError("Evaluation checkpoint config/data/tokenizer mismatch")
     model.load_state_dict(state["model"])
-    if parameter_digest(model) != state["parameter_digest"]:
+    checkpoint_digest = state["parameter_digest"]
+    del state
+    if parameter_digest(model) != checkpoint_digest:
         raise ValueError("Checkpoint digest mismatch")
     selected = [task for task in tasks if task["split"] == (split or config["tasks"]["eval_split"])]
     if not selected:
@@ -216,7 +238,7 @@ def evaluate(config, checkpoint, *, split=None):
                                 config["sampling"]["max_context"], config["training"]["seed"] + index)
         response = tokenizer.decode(tokens)
         rows.append({"task_id": task["task_id"], "response": response, "verification": verify(response, task["reference"])})
-    return {"schema_version": "math-evaluation-v1", "checkpoint_digest": state["parameter_digest"],
+    return {"schema_version": "math-evaluation-v1", "checkpoint_digest": checkpoint_digest,
             "split": split or config["tasks"]["eval_split"], "samples": rows,
             "accuracy": sum(r["verification"]["status"] == "correct" for r in rows) / len(rows),
             "scope": "pipeline smoke; not evidence of capability improvement"}

@@ -32,10 +32,10 @@ def doctor(plan):
 def _math_doctor(plan):
     """Use the shared backend probes without invoking Harbor task workers."""
     config = plan['config']
-    from harborrl.math.data import load_tasks
+    from harborrl.math.config import validate_files
     checks = []
     try:
-        rows = load_tasks(config['tasks']['path'])
+        rows = validate_files(config)
         checks.append({'service': 'locked math tasks', 'ok': True, 'count': len(rows)})
     except (ValueError, OSError, TypeError) as exc:
         checks.append({'service': 'locked math tasks', 'ok': False, 'detail': str(exc)})
@@ -55,6 +55,30 @@ def _math_doctor(plan):
         except (ValueError, OSError, TypeError, KeyError) as exc:
             checks.append({'service': 'frozen PRM identity', 'ok': False, 'detail': str(exc)})
     return checks + _doctor(plan, math_only=True)
+
+
+def _gpu_budget(required):
+    check = {"resource": "visible GPU budget", "required": required, "ok": False}
+    if not shutil.which("nvidia-smi"):
+        return {**check, "detail": "nvidia-smi unavailable"}
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+                                capture_output=True, text=True, timeout=10, check=True)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {**check, "detail": str(exc)}
+    devices = {line.strip() for line in result.stdout.splitlines() if line.strip().isdigit()}
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    count = len(devices)
+    if visible is not None:
+        selected = set()
+        for item in visible.split(","):
+            item = item.strip()
+            if item not in devices and not item.startswith(("GPU-", "MIG-")):
+                break
+            selected.add(item)
+        count = min(count, len(selected))
+    return {**check, "available": count, "ok": count >= required,
+            "detail": f"{count} visible GPUs, deployment.num_gpus={required}"}
 
 
 def _doctor(plan, *, math_only=False):
@@ -132,8 +156,10 @@ def _doctor(plan, *, math_only=False):
         paths.append(('training.resume', config['training']['resume']))
     if math_only and config['algorithm']['name'] == 'opd':
         paths.append(('teacher.checkpoint', config['teacher']['checkpoint']))
+    if math_only and 'process_reward' in config:
+        paths.append(('process_reward.checkpoint', config['process_reward']['checkpoint']))
     for key, path in paths:
-        checks.append({"path": key, "ok": Path(path).exists()})
+        checks.append({"path": key, "ok": Path(path).is_dir() if math_only else Path(path).exists()})
 
     model_config = Path(config["model"]["checkpoint"]) / "config.json"
     if model_config.is_file():
@@ -226,19 +252,7 @@ def _doctor(plan, *, math_only=False):
             checks.append({"service": "sglang image", "ok": sglang_image.endswith(SGLANG_IMAGE_TAG),
                            "detail": sglang_image})
 
-        if shutil.which("nvidia-smi"):
-            try:
-                result = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-                                        capture_output=True, text=True, timeout=10, check=True)
-                visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-                count = (len([item for item in visible.split(",") if item.strip() and item.strip() != "-1"])
-                         if visible is not None else len(result.stdout.splitlines()))
-                checks.append({"resource": "visible GPU budget", "available": count,
-                               "ok": count >= config["deployment"]["num_gpus"]})
-            except (subprocess.SubprocessError, OSError) as exc:
-                checks.append({"resource": "visible GPU budget", "ok": False, "detail": str(exc)})
-        else:
-            checks.append({"resource": "visible GPU budget", "ok": False, "detail": "nvidia-smi unavailable"})
+        checks.append(_gpu_budget(config["deployment"]["num_gpus"]))
 
     if config["training"]["backend_contract"] != "slime-legacy":
         from harborrl.backends.slime_v032.launcher import hook_modules

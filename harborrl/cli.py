@@ -1,10 +1,12 @@
-"""Public entry point for the native HarborRL training pipeline."""
+"""Plan, check and launch HarborRL native and text math training."""
 from __future__ import annotations
 
 import argparse
 import json
 import sys
 from pathlib import Path
+
+import yaml
 
 
 def main(argv=None):
@@ -44,7 +46,17 @@ def main(argv=None):
         return hub_main(argv[1:])
     parser = argparse.ArgumentParser(
         prog="harborrl", description=__doc__, allow_abbrev=False,
-        epilog="New here? harborrl hello. Configuration tools: harborrl options --help; harborrl validate --help; harborrl init --help; harborrl web --help."
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=("Other commands\n"
+                "  hello      Run the first-use walkthrough\n"
+                "  list       List models, harnesses, tasks or algorithms\n"
+                "  options    Browse configuration options\n"
+                "  init       Create a configuration bundle\n"
+                "  validate   Check a configuration offline\n"
+                "  web        Start the local console\n"
+                "  hub        Manage task datasets\n"
+                "  profile    Inspect profiling data\n"
+                "  distill    Plan and run distillation"),
     )
     parser.add_argument("-model", help="Slime model preset to select")
     parser.add_argument("-harness", help="agent harness to select")
@@ -58,8 +70,7 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     from harborrl.config import launch_plan, load_config
-    from harborrl.deployment.schema import embedded_local, load_deployment
-    from harborrl.deployment.schema import summary as deployment_summary
+    from harborrl.deployment import schema
 
     if args.config_path and args.config_option:
         parser.error(
@@ -69,6 +80,10 @@ def main(argv=None):
     config_path = args.config_option or args.config_path
     if config_path is None and any(value is not None for value in dimensions):
         config_path = "config.yaml"
+        if not Path(config_path).is_file():
+            parser.error("dimension flags require config.yaml in the current directory. "
+                         "Pass --config PATH or run 'harborrl init --out-dir site' and use "
+                         "--config site/config.yaml --deployment site/deployment.yaml")
     if config_path is None:
         parser.error("a configuration file is required")
 
@@ -77,21 +92,6 @@ def main(argv=None):
         overrides.append(f"model.args_file={args.model}")
     if args.harness is not None:
         overrides.append(f"harness.name={args.harness.replace('-', '_')}")
-    if args.alg is not None:
-        from harborrl.math_registry import MATH_REGISTRY
-
-        matches = [
-            spec for spec in MATH_REGISTRY.algorithms.items()
-            if args.alg in (spec.id,)
-        ]
-        if not matches:
-            parser.error(
-                f"unsupported algorithm: {args.alg}; "
-                f"supported algorithms: "
-                f"{', '.join(spec.id for spec in MATH_REGISTRY.algorithms.items())}"
-            )
-        contract = next(iter(matches[0].training_backend_contracts))
-        overrides.append(f"training.backend_contract={contract}")
 
     try:
         config = load_config(
@@ -99,16 +99,27 @@ def main(argv=None):
             overrides,
             task_ids=None if args.task is None else [args.task],
         )
-        deployment, deployment_source = load_deployment(args.deployment)
+        if args.alg is not None:
+            if config["execution"]["backend"] == "text_math":
+                algorithm = config["algorithm"]["name"]
+                if args.alg != algorithm:
+                    parser.error(f"-alg {args.alg} conflicts with text_math algorithm.name={algorithm}. "
+                                 "Use a matching configuration or omit -alg")
+            else:
+                from harborrl.math_registry import select_math
+
+                algorithm = select_math(config).algorithm.id
+                if args.alg != algorithm:
+                    parser.error(f"unsupported algorithm: {args.alg}. This backend requires -alg {algorithm}")
+        deployment, deployment_source = schema.load_deployment(args.deployment)
         if deployment_source == "embedded-local":
-            deployment = embedded_local(
-                run_root=str(Path(config["output"]["root"]).resolve()),
-                workers=config["harbor"]["workers"],
-                expected_gpus=config["deployment"]["num_gpus"],
-            )
+            deployment = schema.embedded_for_training(config)
+        conflicts = [message for _, message in schema.training_conflicts(config, deployment)]
+        if conflicts:
+            parser.error("; ".join(conflicts))
         plan = launch_plan(config)
-        plan["deployment"] = deployment_summary(deployment, deployment_source)
-    except (TypeError, ValueError, OSError) as exc:
+        plan["deployment"] = schema.summary(deployment, deployment_source)
+    except (TypeError, ValueError, OSError, AttributeError, KeyError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     if args.dry_run:
         print(json.dumps(plan, indent=2))

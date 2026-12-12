@@ -20,7 +20,9 @@ MATH_FIELDS = {key: FIELDS[key] for key in (
 MATH_FIELDS = {**MATH_FIELDS, 'tasks': {'path'}, 'consistency': FIELDS['consistency'], 'profiling': FIELDS['profiling']}
 
 
-def load_config(config, path, overrides=None, task_ids=None):
+def load_config(config, path, overrides=None, task_ids=None, *, check_files=True):
+    if type(config.get('schema_version')) is not int or config['schema_version'] != 2:
+        raise ValueError('text_math requires schema_version: 2')
     if task_ids is not None:
         raise ValueError('text_math uses the locked train split, not Harbor task selectors')
     config['consistency'] = validate_consistency(config.get('consistency'))
@@ -116,7 +118,9 @@ def load_config(config, path, overrides=None, task_ids=None):
     if deployment['layout'] not in ('split', 'colocate'):
         raise ValueError('layout must be split or colocate')
     if deployment['layout'] == 'split' and deployment['actor_gpus'] + deployment['rollout_gpus'] > deployment['num_gpus']:
-        raise ValueError('GPU budget exceeded')
+        raise ValueError(f"GPU budget exceeded: deployment.actor_gpus ({deployment['actor_gpus']}) + "
+                         f"deployment.rollout_gpus ({deployment['rollout_gpus']}) > "
+                         f"deployment.num_gpus ({deployment['num_gpus']})")
     if deployment['layout'] == 'colocate' and not deployment['actor_gpus'] == deployment['rollout_gpus'] == deployment['num_gpus']:
         raise ValueError('colocate GPU counts must match')
     if (deployment['actor_gpus'] % deployment['actor_tensor_parallel_size']
@@ -126,10 +130,16 @@ def load_config(config, path, overrides=None, task_ids=None):
         raise ValueError('model.args_file must name a Slime model preset')
     if config['consistency']['mode'] != 'off':
         raise ValueError('text_math currently requires consistency.mode: off; Harbor sidecars are not math evidence')
+    if check_files:
+        validate_files(config)
+    return config
+
+
+def validate_files(config):
     rows = load_tasks(config['tasks']['path'])
     if not any(row['split'] == 'train' for row in rows):
         raise ValueError('text_math requires a nonempty train split')
-    return config
+    return rows
 
 
 def launch_plan(config):

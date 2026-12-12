@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from harborrl.deployment import remote
-from harborrl.deployment.schema import destination
+from harborrl.deployment.schema import destination, training_conflicts
 
 
 def _check(role, machine, name, ok, detail="", hint=None, duration_ms=None):
@@ -178,11 +178,13 @@ def gpu_checks(plan, deployment):
 
     started = time.monotonic()
     gpu_list = execute("nvidia-smi --query-gpu=index --format=csv,noheader")
-    visible = len([line for line in gpu_list.stdout.splitlines() if line.strip()])
+    visible = len({line.strip() for line in gpu_list.stdout.splitlines() if line.strip().isdigit()})
+    required = config["deployment"]["num_gpus"]
     checks.append(_check(
         "gpu_target", machine, "gpu_target.expected_gpus",
-        gpu_list.returncode == 0 and visible >= gpu["expected_gpus"],
-        f"{visible} visible GPUs (returncode {gpu_list.returncode})",
+        gpu_list.returncode == 0 and visible >= gpu["expected_gpus"] >= required,
+        f"{visible} visible GPUs (returncode {gpu_list.returncode}), "
+        f"gpu_target.expected_gpus={gpu['expected_gpus']}, deployment.num_gpus={required}",
         hint="check CUDA visibility and the GPU allocation before training",
         duration_ms=(time.monotonic() - started) * 1000))
     return checks
@@ -306,6 +308,10 @@ def _control_loop_checks(deployment):
 
 def preflight(plan, deployment, *, live=True):
     """Run every deployment layer; remote probes are skipped when live=False."""
+    conflicts = [_check("deployment", deployment["manager"]["id"], path, False, message)
+                 for path, message in training_conflicts(plan["config"], deployment)]
+    if conflicts:
+        return conflicts
     if not live:
         return [_check("deployment", deployment["manager"]["id"], "deployment.config",
                        True, "dry-run: parsed and validated, remote probes skipped")]

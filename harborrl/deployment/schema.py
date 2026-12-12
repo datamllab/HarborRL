@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import shlex
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 import yaml
@@ -83,7 +83,8 @@ def _bool(value, label):
 
 def _absolute_path(value, label):
     value = _nonempty_str(value, label)
-    if not Path(value).is_absolute():
+    # A Windows controller can inspect a Linux deployment offline.
+    if not (Path(value).is_absolute() or PurePosixPath(value).is_absolute()):
         raise DeploymentError(f"{label} must be an absolute path in target-machine semantics")
     return value
 
@@ -622,6 +623,30 @@ def embedded_local(*, run_root=None, workers=(), expected_gpus=1):
                          "gpu_to_controller": True, "worker_to_gateway": True,
                          "manager_to_gpu_inference": True},
     })
+
+
+def embedded_for_training(training):
+    return embedded_local(run_root=training["output"]["root"],
+                          workers=training.get("harbor", {}).get("workers", ()),
+                          expected_gpus=training["deployment"]["num_gpus"])
+
+
+def training_conflicts(training, deployment):
+    """Static launch constraints shared by plans, offline validation and preflight."""
+    required = training["deployment"]["num_gpus"]
+    gpu = deployment["gpu_target"]
+    if gpu["expected_gpus"] < required:
+        yield ("gpu_target.expected_gpus",
+               f"GPU budget insufficient: gpu_target.expected_gpus ({gpu['expected_gpus']}) "
+               f"is below training deployment.num_gpus ({required})")
+    if training["execution"]["backend"] == "text_math":
+        if deployment["manager"]["mode"] != "embedded":
+            yield "manager.mode", "text_math requires manager.mode=embedded (no Harbor gateway)"
+        if gpu["transport"] != "local":
+            yield "gpu_target.transport", "text_math requires gpu_target.transport=local"
+        rollout = deployment["rollout"]
+        if rollout["provider"] != "embedded" or rollout["workers"]:
+            yield "rollout", "text_math requires rollout.provider=embedded with no Harbor workers"
 
 
 DEFAULT_FILENAME = "deployment.yaml"

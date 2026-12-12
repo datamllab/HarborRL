@@ -45,12 +45,10 @@ For offline model inference, install compatible PyTorch and Transformers and run
 
 HarborRL is a lightweight framework for training tool-using agents on verifiable, sandboxed tasks. It makes model serving, trajectory generation, tool execution, verifier rewards, and policy updates into a single reproducible pipeline.
 
-HarborRL supports flexible combinations of **Models × Algorithms × Tasks × Harnesses (MATH)**:
+HarborRL organizes training around **Models × Algorithms × Tasks × Harnesses (MATH)**. The Harbor ecosystem spans **200+** tasks and **40+** harnesses. These counts do not imply that every training combination has been verified.
 
-- **Models:** RL training using Qwen and GLM as base models.
-- **Algorithms:** GRPO and DAPO for RL training.
-- **Tasks:** RL training on **200+** Harbor-format tasks in isolated workers, including Terminal-Bench, SWE-Bench, Deep-SWE, and more.
-- **Harnesses:** RL training with **40+** harness frameworks, including Claude Code, Codex, LangGraph, SWE-agent, and more.
+- The [native registry](harborrl/math_registry.py) covers Qwen (`qwen`), GRPO (`grpo`), the `native_harbor` and `harbor_jsonl` task providers, and Claude Code (`claude_code`).
+- For math, use the separate [`text_math` configuration](examples/math/train.yaml). It defaults to GRPO. DAPO and OPD require their own algorithm settings.
 
 ## Quick Start
 
@@ -81,7 +79,28 @@ uv run harborrl --help
 uv run pytest
 ```
 
-Expected result: uv executes the installed entry point and tests without activating the virtual environment manually. `train` accepts command composition or a YAML file; `doctor` validates a YAML deployment.
+`uv run` uses the installed entry point without manual activation. Keep the optional `prm` extra in a separate environment from either `distill` or `sandbox`.
+
+### Try math on CPU
+
+From the Linux checkout root, import [two questions](examples/math/questions.jsonl), score [sample answers](examples/math/reward_trials.jsonl), then preview a training plan. No model weights or GPU are required.
+
+```bash
+mkdir -p runs
+DATA="$(mktemp -d "$PWD/runs/math.XXXXXX")/data"
+uv run harborrl data import examples/math/questions.jsonl --output "$DATA" \
+  --source "HarborRL arithmetic demo" --license MIT --verifier exact_rational_v1
+uv run harborrl reward test --dataset "$DATA" --samples examples/math/reward_trials.jsonl
+uv run harborrl train examples/math/train.yaml --set "tasks.path=$DATA/tasks.jsonl" --dry-run
+```
+
+For `2 + 6 = 8`, the answers `7`, `6`, `5` each score −1. The unparseable `?` scores 0, so its advantage over the group mean is +0.75 despite no correct answer. Compare this warning with the correct and incorrect answers to `9 − 4`. `--dry-run` checks the configuration and prints the plan without updating weights.
+
+- Import requires a new output directory, the dataset origin (`--source`) and its license (`--license`). It writes `tasks.jsonl` and `manifest.json`. It detects `question` or `prompt` and `answer` or `reference`. Use `--prompt-column` and `--answer-column` for other or ambiguous names.
+- JSONL and JSON arrays work by default. Optional `pyarrow` adds local Hugging Face `save_to_disk` directories and Parquet files. Total input and the generated `tasks.jsonl` are each limited to 16 MiB. Prompts may contain up to 8,192 characters.
+- `reward test --reward-fn MODULE:FUNCTION` runs local Python code. Choose a trusted function. Its scores are for diagnostics only and do not change the training reward.
+
+### Native training stack
 
 For native training, install the pinned backend stack in a writable location:
 
@@ -92,11 +111,11 @@ bash scripts/bootstrap_backends.sh "$BACKEND_DIR"
 
 ### Train
 
-After installation, choose one of the two configuration styles:
+Prepare a native training YAML and set `CONFIG` to its path. The four flags override an existing configuration. Without `--config`, the shorthand requires `config.yaml` in the working directory.
 
 ```bash
-# Compose the four training dimensions.
-uv run harborrl train -model qwen3-8B -harness claude-code -task terminal-bench -alg grpo
+# Override four dimensions. The locked catalog must contain the terminal-bench ID.
+uv run harborrl train --config "$CONFIG" -model qwen3-8B -harness claude-code -task terminal-bench -alg grpo
 
 # Load a complete, reproducible training configuration.
 uv run harborrl train "$CONFIG"
@@ -108,7 +127,7 @@ For a bootstrap-aware YAML launch, use:
 bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR"
 ```
 
-The command style is a shorthand over `config.yaml` in the working directory (or the file selected with `--config`) and selects the four training dimensions. The YAML style is the complete launch definition: it also pins checkpoints, workers, serving settings, GPU topology, sampling limits, and output locations. Start from [examples/native/train_qwen_native.yaml](examples/native/train_qwen_native.yaml) and keep site-specific files outside the repository.
+The YAML pins checkpoints, workers, serving settings, GPU topology, sampling limits, and output locations. Start from [examples/native/train_qwen_native.yaml](examples/native/train_qwen_native.yaml) and keep site-specific files outside the repository.
 
 ## See HarborRL in Action
 

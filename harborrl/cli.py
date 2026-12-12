@@ -19,6 +19,14 @@ def main(argv=None):
         from harborrl.hello import main as hello_main
 
         return hello_main(argv[1:])
+    if argv and argv[0] == "data":
+        from harborrl.data.cli import main as data_main
+
+        return data_main(argv[1:])
+    if argv and argv[0] == "reward":
+        from harborrl.reward_cli import main as reward_main
+
+        return reward_main(argv[1:])
     if argv and argv[0] == "web":
         from harborrl.webui.cli import main as web_main
 
@@ -49,6 +57,8 @@ def main(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=("Other commands\n"
                 "  hello      Run the first-use walkthrough\n"
+                "  data       Import local math tasks with data import\n"
+                "  reward     Diagnose sample rewards with reward test\n"
                 "  list       List models, harnesses, tasks or algorithms\n"
                 "  options    Browse configuration options\n"
                 "  init       Create a configuration bundle\n"

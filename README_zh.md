@@ -45,12 +45,10 @@
 
 HarborRL 是一个轻量级框架，用于在可验证、可沙箱隔离的任务上训练会使用工具的智能体。它把模型服务、轨迹生成、工具执行、验证器奖励和策略更新组成一条可复现流水线。
 
-HarborRL 支持 **Models × Algorithms × Tasks × Harnesses (MATH)** 的灵活组合：
+HarborRL 按 **Models × Algorithms × Tasks × Harnesses (MATH)** 四个维度组织训练。Harbor 生态涵盖 **200+** 个任务和 **40+** 个 harness，这些数字不代表所有训练组合都已验证。
 
-- **Models：**使用 Qwen 和 GLM 作为基础模型进行 RL 训练。
-- **Algorithms：**支持 GRPO 和 DAPO 等 RL 训练算法。
-- **Tasks：**在隔离 worker 中对 **200+** 个 Harbor 格式任务进行 RL 训练，包括 Terminal-Bench、SWE-Bench、Deep-SWE 等。
-- **Harnesses：**支持 **40+** 个 harness 框架进行 RL 训练，包括 Claude Code、Codex、LangGraph、SWE-agent 等。
+- [原生注册表](harborrl/math_registry.py)目前包含 Qwen（`qwen`）、GRPO（`grpo`）、任务提供方 `native_harbor` 和 `harbor_jsonl`，以及 Claude Code（`claude_code`）。
+- 数学任务使用独立的 [`text_math` 配置](examples/math/train.yaml)。示例默认使用 GRPO，切换到 DAPO 或 OPD 需补充对应的算法配置。
 
 ## 快速开始
 
@@ -79,7 +77,28 @@ uv run harborrl --help
 uv run pytest
 ```
 
-预期结果：uv 直接执行已安装的入口和测试，不需要手动激活虚拟环境。`train` 支持命令组合或 YAML 文件；`doctor` 用于校验 YAML 部署。
+`uv run` 可直接执行已安装的入口，无需手动激活虚拟环境。可选依赖 `prm` 与 `distill` 或 `sandbox` 需要分环境安装。
+
+### 在 CPU 上体验数学任务
+
+在 Linux 源码根目录运行以下命令，依次导入[两道题](examples/math/questions.jsonl)、检查[样例回答](examples/math/reward_trials.jsonl)的奖励、预览训练计划。全程无需模型权重或 GPU。
+
+```bash
+mkdir -p runs
+DATA="$(mktemp -d "$PWD/runs/math.XXXXXX")/data"
+uv run harborrl data import examples/math/questions.jsonl --output "$DATA" \
+  --source "HarborRL arithmetic demo" --license MIT --verifier exact_rational_v1
+uv run harborrl reward test --dataset "$DATA" --samples examples/math/reward_trials.jsonl
+uv run harborrl train examples/math/train.yaml --set "tasks.path=$DATA/tasks.jsonl" --dry-run
+```
+
+第一题 `2 + 6 = 8` 中，`7`、`6`、`5` 各得 −1 分，无法解析的 `?` 得 0 分。全组无人答对，但 `?` 的得分比组内平均分高 0.75，因而获得正优势并触发告警。可对照第二题 `9 − 4` 中一对一错的回答。`--dry-run` 仅检查配置并打印训练计划，不执行真实训练或权重更新。
+
+- 导入时须指定尚不存在的输出目录、数据来源 `--source` 和许可证 `--license`，导入后生成 `tasks.jsonl` 和 `manifest.json`。自动识别题目列 `question` 或 `prompt`、答案列 `answer` 或 `reference`。列名不同或有歧义时，用 `--prompt-column` 和 `--answer-column` 指定。
+- 默认支持 JSONL 和 JSON 数组。选装 `pyarrow` 后可读取本地 Hugging Face `save_to_disk` 目录和 Parquet 文件。输入总量和生成的 `tasks.jsonl` 各限 16 MiB，每道题的提示最多 8192 个字符。
+- `reward test --reward-fn MODULE:FUNCTION` 会执行本地 Python 代码，只应使用受信任的函数。自定义奖励仅用于诊断，不改变训练奖励。
+
+### 原生训练栈
 
 如需原生训练，请把固定版本的 native 训练栈安装到可写位置：
 
@@ -90,11 +109,11 @@ bash scripts/bootstrap_backends.sh "$BACKEND_DIR"
 
 ### 训练
 
-完成安装后，从两种配置方式中选择一种：
+先准备原生训练 YAML，将 `CONFIG` 设为其路径。四维简写用于覆盖已有配置。省略 `--config` 时，当前目录必须有 `config.yaml`。
 
 ```bash
-# 直接组合四个训练维度。
-uv run harborrl train -model qwen3-8B -harness claude-code -task terminal-bench -alg grpo
+# 覆盖四个训练维度。锁定的任务目录中须有 terminal-bench 这个 ID。
+uv run harborrl train --config "$CONFIG" -model qwen3-8B -harness claude-code -task terminal-bench -alg grpo
 
 # 加载完整且可复现的训练配置。
 uv run harborrl train "$CONFIG"
@@ -106,7 +125,7 @@ uv run harborrl train "$CONFIG"
 bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR"
 ```
 
-命令方式是基于当前目录 `config.yaml`（或通过 `--config` 选择的文件）的简写形式，用于选择四个训练维度。YAML 方式是完整的启动定义，还会固定 checkpoint、worker、serving 设置、GPU 拓扑、采样限制和输出位置。可以从[示例配置](examples/native/train_qwen_native.yaml)开始，并把站点专属文件保存在仓库外。
+YAML 文件还会固定 checkpoint、worker、serving 设置、GPU 拓扑、采样限制和输出位置。可以从[示例配置](examples/native/train_qwen_native.yaml)开始，并把站点专属文件保存在仓库外。
 
 ## 操作演示
 

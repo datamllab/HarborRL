@@ -58,6 +58,43 @@ def test_public_math_first_run(tmp_path, source_root):
     assert not list(tmp_path.iterdir())
 
 
+def test_math_import_reward_and_dry_run(tmp_path):
+    dataset = tmp_path / "math"
+    cli(ROOT, "data", "import", "examples/math/questions.jsonl", "--output", dataset,
+        "--source", "HarborRL arithmetic demo", "--license", "MIT", "--verifier", "exact_rational_v1")
+    manifest = json.loads((dataset / "manifest.json").read_bytes())
+    assert manifest["mapping"] == {"prompt": "question", "reference": "answer"}
+    assert manifest["splits"] == {"train": 1, "validation": 1}
+    tasks = dataset / "tasks.jsonl"
+    addition, subtraction = map(json.loads, tasks.read_bytes().splitlines())
+    assert "2 + 6" in addition["prompt"] and addition["reference"] == "8"
+
+    trials = Path("examples/math/reward_trials.jsonl")
+    samples = [json.loads(line) for line in (ROOT / trials).read_bytes().splitlines()]
+    assert [s["response"] for s in samples if s["task_id"] == "add-2-6"] == ["7", "6", "5", "?"]
+    result = cli(ROOT, "reward", "test", "--dataset", dataset, "--samples", trials, "--json")
+    report = json.loads(result.stdout)
+    assert report["trainable"] is False
+    counterexample, mixed = report["groups"]
+    assert counterexample["task_id"] == addition["task_id"] == "add-2-6"
+    rows = counterexample["samples"]
+    assert [row["parsed"] for row in rows] == ["7", "6", "5", None]
+    assert [row["reward"] for row in rows] == [-1, -1, -1, 0]
+    assert rows[-1]["status"] == "unparseable" and rows[-1]["advantage"] == 0.75
+    assert set(counterexample["warnings"]) == {
+        "positive_advantage_without_correct_answer", "unparseable_outscores_incorrect",
+    }
+    assert mixed["task_id"] == subtraction["task_id"] == "subtract-9-4"
+    assert [row["status"] for row in mixed["samples"]] == ["correct", "incorrect"]
+    assert not mixed["warnings"]
+
+    plan = json.loads(cli(ROOT, "train", "examples/math/train.yaml", "--set",
+                          f"tasks.path={tasks}", "--dry-run").stdout)
+    assert Path(plan["config"]["tasks"]["path"]) == tasks.resolve()
+    assert plan["config"]["execution"]["backend"] == "text_math"
+    assert plan["math"]["algorithm"]["id"] == "grpo"
+
+
 @pytest.mark.parametrize("name", ["grpo", "dapo"])
 @pytest.mark.parametrize("flag", [None, "grpo", "dapo"])
 def test_algorithm_selection(tmp_path, name, flag):
@@ -187,7 +224,8 @@ def test_visible_gpu_budget_cannot_exceed_inventory(tmp_path, monkeypatch):
 
 def test_command_discovery_and_missing_default(tmp_path):
     help_text = cli(tmp_path, "--help").stdout
-    for name in ("hello", "list", "options", "init", "validate", "web", "hub", "profile", "distill", "train", "doctor"):
+    for name in ("hello", "data import", "reward test", "list", "options", "init", "validate",
+                 "web", "hub", "profile", "distill", "train", "doctor"):
         assert name in help_text
     result = cli(tmp_path, "train", "-model", "qwen3-8B", "-harness", "claude-code",
                  "-task", "terminal-bench", "-alg", "grpo", code=2)

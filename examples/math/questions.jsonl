@@ -1,0 +1,2 @@
+{"task_id":"add-2-6","question":"What is 2 + 6? Return only the number.","answer":"8","split":"train"}
+{"task_id":"subtract-9-4","question":"What is 9 - 4? Return only the number.","answer":"5","split":"validation"}

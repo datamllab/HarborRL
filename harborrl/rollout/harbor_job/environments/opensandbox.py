@@ -1,11 +1,13 @@
 """Audited lifecycle around Harbor's OpenSandbox environment."""
 import asyncio
+import copy
 import fcntl
 import json
 import os
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from pathlib import Path
 
@@ -39,6 +41,59 @@ async def startup_slot(directory, count):
     finally:
         if held is not None:
             held.close()
+
+
+def _persist_lifecycle(evidence, record, overlap, intervals=None):
+    temporary = None
+    event = evidence / 'sandbox-events' / f'{len(record["events"]):04d}.json'
+
+    def run(stage, operation, *args):
+        if intervals is None:
+            return operation(*args)
+        start = time.perf_counter()
+        try:
+            return operation(*args)
+        finally:
+            intervals[stage] = (start, time.perf_counter())
+
+    def write_snapshot():
+        nonlocal temporary
+        with tempfile.NamedTemporaryFile(mode='w', dir=evidence, delete=False) as stream:
+            temporary = stream.name
+            json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    try:
+        if overlap:
+            # Both writers read one detached state. The first publish may still be creating its parent.
+            record = copy.deepcopy(record)
+            evidence.mkdir(parents=True, exist_ok=True)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                snapshot = pool.submit(run, 'snapshot', write_snapshot)
+                run('publish', publish, event, record)
+            # Shutdown joins even on cancellation. A failed publish takes precedence over the worker.
+            snapshot.result()
+        else:
+            run('publish', publish, event, record)
+            run('snapshot', write_snapshot)
+        run('replace', os.replace, temporary, evidence / 'sandbox-lifecycle.json')
+    except BaseException:
+        if temporary is not None:
+            with suppress(OSError):  # Keep the original persistence failure.
+                os.unlink(temporary)
+        raise
+
+
+def _lifecycle_metrics(intervals, state, overlap):
+    attributes = {'status': state, 'overlap_lifecycle_fsync': overlap}
+    for stage, (start, end) in intervals.items():
+        attributes[stage + '_sec'] = end - start
+    if 'publish' in intervals and 'snapshot' in intervals:
+        p0, p1 = intervals['publish']
+        s0, s1 = intervals['snapshot']
+        attributes['overlap_sec'] = max(0.0, min(p1, s1) - max(p0, s0))
+    return attributes
 
 
 class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
@@ -100,6 +155,8 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
 
     def record_state(self, state):
         from harborrl.profiling import emit_event
+        from harborrl.profiling.events import writer
+
         now = time.perf_counter()
         previous = getattr(self, '_profile_state', None)
         if previous is not None:
@@ -108,12 +165,21 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
         emit_event('sandbox.lifecycle', attributes={'status': state})
         self.record['state'] = state
         self.record['events'].append({'state': state, 'time': time.time()})
-        publish(self.evidence / 'sandbox-events' / f'{len(self.record["events"]):04d}.json', self.record)
-        with tempfile.NamedTemporaryFile(mode='w', dir=self.evidence, delete=False) as stream:
-            json.dump(self.record, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(stream.name, self.evidence / 'sandbox-lifecycle.json')
+
+        overlap = self.cfg.get('overlap_lifecycle_fsync') is True
+        if writer() is None:
+            return _persist_lifecycle(self.evidence, self.record, overlap)
+
+        intervals = {}
+        outcome = 'error'
+        start = time.perf_counter()
+        try:
+            _persist_lifecycle(self.evidence, self.record, overlap, intervals)
+            outcome = 'end'
+        finally:
+            with suppress(Exception):  # Diagnostics must not change the persistence result.
+                emit_event('sandbox.lifecycle_io', outcome, duration_sec=time.perf_counter() - start,
+                           attributes=_lifecycle_metrics(intervals, state, overlap))
 
     def cleanup_required(self, reason):
         publish(self.evidence / 'cleanup-required.json', {

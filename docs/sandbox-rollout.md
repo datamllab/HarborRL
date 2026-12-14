@@ -18,6 +18,14 @@ Budget truncation for pinned Claude Code `2.1.141` requires matching session, lo
 
 Each Sandbox attempt leases capacity against `max_live_instances` and its image limit. `startup_concurrency` separately bounds simultaneous creation. Cross-host lock directories require shared-filesystem flock support. Failed slots cancel and await their siblings before recovery.
 
+### Overlap lifecycle writes
+
+Set `overlap_lifecycle_fsync: true` at the top level of the trusted Sandbox YAML to overlap the two writes for each state. The field accepts only a boolean and is independent of `overlap_binary_checksum`. Omission preserves the existing configuration and runtime digest. An explicit value participates in the digest. Omission and `false` both select serial writes.
+
+The caller publishes the immutable event with the same conflict checks and file and directory syncs as before. One temporary thread writes, flushes, syncs and closes a separate snapshot file. The caller joins it even on cancellation and replaces the snapshot atomically only after both writes succeed. A failure leaves the previous snapshot in place and removes the temporary file. A published event may remain ahead of the snapshot. If both writes fail, the publication error takes priority. Each call finishes synchronously. Independent deletion evidence still gates capacity release.
+
+With an active profiling writer in `metrics` or `detailed` mode, `sandbox.lifecycle_io` reports one `end` or `error` event per state. `duration_sec` measures persistence from after the state update through replacement or failure cleanup, including thread setup and join. Attributes identify the state (`status`) and switch (`overlap_lifecycle_fsync`). `publish_sec` covers the full event publication, `snapshot_sec` covers temporary file creation through close, and `replace_sec` covers atomic replacement. Failed calls report only attempted stages. `overlap_sec` measures the intersection of the publication and snapshot intervals when both ran. Use `duration_sec` for elapsed time. Subtract the intersection once when combining stage times, and keep this breakdown separate from the enclosing state duration.
+
 ### Overlap the local checksum with readiness
 
 For `installation.mode: offline_binary`, set `overlap_binary_checksum: true` at the top level of the trusted Sandbox YAML. Omit it or set it to `false` for the original serial check. The runtime digest covers the setting. Agent and model inputs cannot enable it.

@@ -18,6 +18,14 @@
 
 每次 Sandbox 尝试都要取得容量租约，同时占用 `max_live_instances` 总配额和对应镜像配额。`startup_concurrency` 单独限制并发创建数。跨主机锁目录需要共享文件系统支持 flock。槽位失败后，先取消并等待同组其余任务结束，再决定是否恢复。
 
+### 并行写入生命周期事件和快照
+
+在可信 Sandbox YAML 顶层设置 `overlap_lifecycle_fsync: true`，可让同一状态的两次写入并行执行。该字段仅接受布尔值，与 `overlap_binary_checksum` 相互独立。省略时保留原配置和运行时摘要，显式设置的值参与摘要计算。省略或设为 `false` 均使用串行写入。
+
+调用线程发布不可变事件，保留原有冲突检查及文件和目录同步。一个临时线程负责将快照写入独立的临时文件，刷新缓冲区、同步并关闭文件。调用线程即使遇到取消也会等待该线程退出，只有两路均成功后才原子替换快照。失败时保留旧快照并清理临时文件，已发布的事件可能领先于快照。两路均失败时优先报告事件发布错误。每次调用同步完成，释放容量仍需独立删除证据。
+
+在 `metrics` 或 `detailed` 模式且分析记录器启用时，`sandbox.lifecycle_io` 为每个状态记录一次 `end` 或 `error` 事件。`duration_sec` 从状态更新后开始，计至替换完成或失败清理结束，包含线程创建和等待退出。属性 `status` 和 `overlap_lifecycle_fsync` 分别标明状态和开关。`publish_sec` 覆盖事件发布全过程，`snapshot_sec` 从创建临时文件计至关闭，`replace_sec` 仅计原子替换。失败时只记录已尝试的阶段。两路都执行时，`overlap_sec` 表示发布与快照写入区间的交集。总耗时以 `duration_sec` 为准，合并各阶段耗时需扣除一次交集，也不要把这部分耗时再加到所属状态的持续时间上。
+
 ### 在等待就绪时并行计算本地摘要
 
 使用 `installation.mode: offline_binary` 时，可在可信 Sandbox YAML 顶层设置 `overlap_binary_checksum: true`。省略该字段或设为 `false` 时保持原有串行校验。该配置受运行时摘要约束，智能体和模型输入无法开启。

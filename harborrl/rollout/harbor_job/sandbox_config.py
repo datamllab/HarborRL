@@ -35,8 +35,9 @@ def load_sandbox(path):
                 'cleanup_timeout_s': 120, 'max_live_instances': 2, 'startup_concurrency': 1,
                 'adapter': 'harborrl.rollout.harbor_job.environments.opensandbox:ManagedOpenSandboxEnvironment',
                 'options': {}, 'installation': None}
-    # Keep existing runtime digests stable when the deployment omits the switch.
-    if not isinstance(cfg, dict) or not required <= set(cfg) or set(cfg) - required - defaults.keys() - {'overlap_binary_checksum'}:
+    # Keep existing runtime digests stable when the deployment omits either switch.
+    switches = {'overlap_binary_checksum', 'overlap_lifecycle_fsync'}
+    if not isinstance(cfg, dict) or not required <= set(cfg) or set(cfg) - required - defaults.keys() - switches:
         raise ValueError('invalid sandbox configuration fields')
     cfg = {**defaults, **copy.deepcopy(cfg)}
     url = urlsplit(cfg['domain'])
@@ -80,6 +81,8 @@ def load_sandbox(path):
                 raise ValueError('duplicate sandbox task digest binding')
             task_digests.update(digests)
         images.add(binding['image'])
+    if type(cfg.get('overlap_lifecycle_fsync', False)) is not bool:
+        raise ValueError('overlap_lifecycle_fsync must be boolean')
     install = cfg['installation']
     overlap = cfg.get('overlap_binary_checksum', False)
     if type(overlap) is not bool or (overlap and install is None):

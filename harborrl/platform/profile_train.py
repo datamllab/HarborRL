@@ -1,6 +1,7 @@
 """Version-locked Slime loop with explicit iteration completion boundaries."""
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from harborrl.profiling import Span, emit_event, flush, scope
@@ -52,20 +53,30 @@ def train(args, *, actor_cls=None, checked=False):
     with scope(root=root, settings=settings, role="driver"), LiveAggregator(root), ResourceSampler():
         try:
             with Span("startup.models"):
-                pgs = create_placement_groups(args)
-                init_tracking(args)
-                manager, per_epoch = create_rollout_manager(args, pgs["rollout"])
-                actor, critic = create_training_models(args, pgs, manager, actor_cls=actor_cls)
-                if checked:
-                    from harborrl.consistency.train import CheckedActorGroup
-                    actor = CheckedActorGroup(actor, manager, args)
+                stage = Span if settings["mode"] != "off" else nullcontext
+                with stage("startup.models.placement"):
+                    pgs = create_placement_groups(args)
+                with stage("startup.models.tracking"):
+                    init_tracking(args)
+                with stage("startup.models.rollout_manager"):
+                    manager, per_epoch = create_rollout_manager(args, pgs["rollout"])
+                with stage("startup.models.training_models"):
+                    actor, critic = create_training_models(args, pgs, manager, actor_cls=actor_cls)
+                    if checked:
+                        from harborrl.consistency.train import CheckedActorGroup
+                        actor = CheckedActorGroup(actor, manager, args)
                 if args.offload_rollout and not args.release_train:
-                    ray.get(manager.onload_weights.remote())
-                actor.update_weights()
+                    with stage("startup.models.onload_weights"):
+                        ray.get(manager.onload_weights.remote())
+                # Driver wall time includes the actor's existing training.weight_sync.
+                with stage("startup.models.initial_weight_sync"):
+                    actor.update_weights()
                 if args.check_weight_update_equal:
-                    ray.get(manager.check_weights.remote(action="compare"))
+                    with stage("startup.models.compare_weights"):
+                        ray.get(manager.check_weights.remote(action="compare"))
                 if args.offload_rollout:
-                    ray.get(manager.onload_kv.remote())
+                    with stage("startup.models.onload_kv"):
+                        ray.get(manager.onload_kv.remote())
             if args.num_rollout == 0 and args.eval_interval is not None:
                 with Span("evaluation"):
                     ray.get(manager.eval.remote(rollout_id=0))

@@ -14,6 +14,12 @@ harborrl profile export "$RUN_DIR" --format csv --output "$CSV"
 
 Watch shows the latest processed scheduler sample and count. Offline inspect rebuilds the full sampled timeline from `events/` in a run or extracted profile directory. Follow the driver from rollout through training, weight sync and checkpoint. A completed save call measures the driver boundary. Asynchronous storage needs its own durability evidence.
 
+## Diagnosing cold starts
+
+Use `startup.models` for the driver total. Its children time placement, tracking, rollout manager creation, training model creation, initial weight sync and any requested weight loading, comparison or KV loading. `startup.models.initial_weight_sync` includes the wait for actor-side `training.weight_sync` and any consistency checks inside the call. Adding those intervals together would count overlapping work twice.
+
+In a Hub worker journal, match `rollout.hub.*` and `rollout.attempt` to the same `rollout.hub_attempt` via `parent_span_id`. Subtract the parent's begin `monotonic_time` from the attempt's begin time. The parent also covers execution and cleanup, so its full duration overstates this gap. The children separate imports, tokenizer loading, fingerprint computation and checks, backend setup, gateway startup and attempt preparation. Leave any remaining gap unattributed. `first_in_process` marks the first Hub entry per worker process, including failed or synthetic requests. It does not guarantee cold imports or a cold filesystem cache.
+
 ## Timing semantics
 
 Use driver spans for stage wall time. Scheduler TTFT starts at request receipt, prefill spans forward start to prefill completion, and decode spans first to last accepted token. End-to-end throughput includes queueing. Missing or unordered timestamps leave the affected metric absent.

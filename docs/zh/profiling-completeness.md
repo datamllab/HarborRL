@@ -14,6 +14,12 @@ harborrl profile export "$RUN_DIR" --format csv --output "$CSV"
 
 watch 显示最近处理的调度样本及样本数。离线 inspect 可从运行目录或解出的性能目录中的 `events/` 重建采样时间线。沿驱动端依次查看 rollout、训练、权重同步和检查点。保存调用结束只说明驱动端调用已返回，异步存储是否持久化须另行核实。
 
+## 定位冷启动耗时
+
+以 `startup.models` 为驱动端总耗时。子区间分别记录资源放置、跟踪初始化、创建 rollout 管理器、创建训练模型、首次权重同步，以及按条件执行的权重加载、比对和 KV 加载。`startup.models.initial_weight_sync` 已包含等待训练端 `training.weight_sync` 和调用内一致性检查的时间，相加会重复计时。
+
+在同一 Hub 工作进程的日志中，按 `parent_span_id` 将 `rollout.hub.*` 和 `rollout.attempt` 匹配到同一个 `rollout.hub_attempt`。用 attempt 开始时的 `monotonic_time` 减去父区间开始时间，得到前置间隔。父区间总时长还包含执行与清理。子区间分列导入、tokenizer 加载、指纹计算与核验、后端准备、网关启动和 attempt 准备，剩余间隔保留为未归因。`first_in_process` 标记该进程首次进入 Hub 执行器，包含失败或合成请求，不能据此断定依赖或文件系统缓存处于冷态。
+
 ## 时间与覆盖范围
 
 阶段墙钟时间以驱动端区间为准。调度器从收件时刻计算首 token 延迟，预填充从前向开始到预填充完成，解码从首个到末个被接纳的 token。端到端吞吐包含排队。时间戳缺失或乱序时，相应指标留空。

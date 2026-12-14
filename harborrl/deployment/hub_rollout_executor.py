@@ -21,10 +21,29 @@ import os
 import shutil
 import socket
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 from harborrl.gateway.server import Gateway, make_server
 from harborrl.gateway.trace import TraceRegistry
+from harborrl.profiling import Span, scope
+from harborrl.profiling.events import writer
+
+
+# The puller constructs a new executor per task. Only the first entry in a
+# worker process is marked, even if it fails or a second task overlaps it.
+_entry_lock = threading.Lock()
+_entry_pid = None
+
+
+def _first_in_process():
+    global _entry_pid
+    pid = os.getpid()
+    with _entry_lock:
+        if _entry_pid == pid:
+            return False
+        _entry_pid = pid
+        return True
 
 
 def local_ip():
@@ -76,114 +95,132 @@ class RolloutExecutor:
         self.log = log
 
     def execute(self, group_request):
-        from harborrl.profiling import Span, scope
         profiling = group_request.get('profiling', {})
         with scope(root=profiling.get('root'), settings=profiling.get('settings'), role='hub_worker',
-                   rollout_id=group_request.get('rollout_id')), Span('rollout.hub_attempt'):
-            return self._execute(group_request)
+                   rollout_id=group_request.get('rollout_id')):
+            with Span('rollout.hub_attempt', first_in_process=_first_in_process()):
+                return self._execute(group_request)
 
     def _execute(self, group_request):
         """Execute one attempt request; returns a result dict for the hub."""
-        import asyncio
+        stage = Span if writer() is not None else nullcontext
+        with stage('rollout.hub.import_asyncio'):
+            import asyncio
 
-        shared_root = os.environ.get('HARBORRL_HUB_ATTEMPT_MIRROR', '').strip()
-        if not shared_root or not Path(shared_root).is_absolute():
-            raise ValueError(
-                'HARBORRL_HUB_ATTEMPT_MIRROR must be an absolute shared directory '
-                'visible at the same path to workers and trainer')
+        with stage('rollout.hub.prepare'):
+            shared_root = os.environ.get('HARBORRL_HUB_ATTEMPT_MIRROR', '').strip()
+            if not shared_root or not Path(shared_root).is_absolute():
+                raise ValueError(
+                    'HARBORRL_HUB_ATTEMPT_MIRROR must be an absolute shared directory '
+                    'visible at the same path to workers and trainer')
 
-        task_id = group_request.get('task_id') or 'rollout_' + __import__('secrets').token_hex(8)
-        run_id = group_request.get('run_id', 'adhoc')
-        group_id = group_request.get('group_id', task_id)
-        slot_id = str(group_request.get('slot_id', '0'))
+            task_id = group_request.get('task_id') or 'rollout_' + __import__('secrets').token_hex(8)
+            run_id = group_request.get('run_id', 'adhoc')
+            group_id = group_request.get('group_id', task_id)
+            slot_id = str(group_request.get('slot_id', '0'))
 
-        attempt_id = f'{task_id}-{slot_id}'
-        # run_attempt creates the attempt root itself (exist_ok=False) and
-        # must stay its only owner; pre-creating it here made every retry
-        # fail with FileExistsError.
-        attempt_root = self.run_root / attempt_id
+            attempt_id = f'{task_id}-{slot_id}'
+            # run_attempt creates the attempt root itself (exist_ok=False) and
+            # must stay its only owner; pre-creating it here made every retry
+            # fail with FileExistsError.
+            attempt_root = self.run_root / attempt_id
 
-        trace_root = attempt_root / 'traces'
-        registry = TraceRegistry(trace_root)
+            trace_root = attempt_root / 'traces'
+            registry = TraceRegistry(trace_root)
+            model_tag = group_request.get('model_tag', 'qwen3-8B')
 
-        model_tag = group_request.get('model_tag', 'qwen3-8B')
-        from harborrl.math_registry import MATH_REGISTRY
-        model = MATH_REGISTRY.model_for_preset(model_tag)
+        with stage('rollout.hub.import_registry'):
+            from harborrl.math_registry import MATH_REGISTRY
+        with stage('rollout.hub.select_model'):
+            model = MATH_REGISTRY.model_for_preset(model_tag)
 
         backend = group_request.get('backend')
         if backend is None and group_request.get('synthetic'):
             # Transport-only verification: generate without a serving pool.
-            from .hub_synthetic_backend import SyntheticServingBackend
-            backend = SyntheticServingBackend(
-                context=group_request.get('max_context', 32768))
+            with stage('rollout.hub.import_synthetic'):
+                from .hub_synthetic_backend import SyntheticServingBackend
+            with stage('rollout.hub.backend'):
+                backend = SyntheticServingBackend(
+                    context=group_request.get('max_context', 32768))
         if backend is None:
             # A live rollout needs a serving pool; the hub does not carry one,
             # so the caller must supply an endpoint for real generation.
-            endpoint = group_request.get('serving_endpoint')
-            if not endpoint:
-                raise ValueError(
-                    'rollout execution requires serving_endpoint (or an injected backend)')
+            with stage('rollout.hub.endpoint'):
+                endpoint = group_request.get('serving_endpoint')
+                if not endpoint:
+                    raise ValueError(
+                        'rollout execution requires serving_endpoint (or an injected backend)')
             # The tokenizer cannot cross JSON, so load it locally from the
             # checkpoint and verify it still matches the run's lock digests.
-            from transformers import AutoTokenizer
-            ckpt = group_request.get('hf_ckpt')
-            if not ckpt:
-                raise ValueError('live rollout requires hf_ckpt to load the tokenizer')
-            tokenizer = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
-            from harborrl.rollout.runtime import tokenizer_fingerprint
-            tok_digest, tpl_digest = tokenizer_fingerprint(tokenizer)
-            expect_tok = group_request.get('tokenizer_digest')
-            expect_tpl = group_request.get('template_digest')
-            if expect_tok and tok_digest != expect_tok:
-                raise ValueError(f'tokenizer digest mismatch: {tok_digest} != {expect_tok}')
-            if expect_tpl and tpl_digest != expect_tpl:
-                raise ValueError(f'template digest mismatch: {tpl_digest} != {expect_tpl}')
-            from harborrl.gateway.sglang_backend import SGLangBackend
-            audited = group_request.get('audited_raw_logprobs', False)
-            if type(audited) is not bool:
-                raise ValueError('audited_raw_logprobs must be boolean')
-            backend = SGLangBackend(
-                endpoint, tokenizer, model.adapter,
-                tokenizer_digest=tok_digest, template_digest=tpl_digest,
-                max_context=group_request.get('max_context', 32768),
-                audited_raw_logprobs=audited, invalid_tool_json=self.invalid_tool_json)
+            with stage('rollout.hub.import_transformers'):
+                from transformers import AutoTokenizer
+            with stage('rollout.hub.tokenizer_load'):
+                ckpt = group_request.get('hf_ckpt')
+                if not ckpt:
+                    raise ValueError('live rollout requires hf_ckpt to load the tokenizer')
+                tokenizer = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
+            with stage('rollout.hub.import_runtime'):
+                from harborrl.rollout.runtime import tokenizer_fingerprint
+            with stage('rollout.hub.tokenizer_fingerprint'):
+                tok_digest, tpl_digest = tokenizer_fingerprint(tokenizer)
+                expect_tok = group_request.get('tokenizer_digest')
+                expect_tpl = group_request.get('template_digest')
+                if expect_tok and tok_digest != expect_tok:
+                    raise ValueError(f'tokenizer digest mismatch: {tok_digest} != {expect_tok}')
+                if expect_tpl and tpl_digest != expect_tpl:
+                    raise ValueError(f'template digest mismatch: {tpl_digest} != {expect_tpl}')
+            with stage('rollout.hub.import_sglang_backend'):
+                from harborrl.gateway.sglang_backend import SGLangBackend
+            with stage('rollout.hub.backend'):
+                audited = group_request.get('audited_raw_logprobs', False)
+                if type(audited) is not bool:
+                    raise ValueError('audited_raw_logprobs must be boolean')
+                backend = SGLangBackend(
+                    endpoint, tokenizer, model.adapter,
+                    tokenizer_digest=tok_digest, template_digest=tpl_digest,
+                    max_context=group_request.get('max_context', 32768),
+                    audited_raw_logprobs=audited, invalid_tool_json=self.invalid_tool_json)
 
-        max_output_tokens = group_request.get('max_output_tokens', 8192)
-        gateway = Gateway(registry, backend, model=self.profile.get('model', 'policy'),
-                          profiling=group_request.get('profiling', {}).get('settings'),
-                          profile_root=group_request.get('profiling', {}).get('root'),
-                          max_output_tokens=max_output_tokens)
-        server = make_server(gateway, host='0.0.0.0', port=0)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True,
-                                  name=f'hub-gateway-{task_id}')
-        thread.start()
+        with stage('rollout.hub.gateway'):
+            max_output_tokens = group_request.get('max_output_tokens', 8192)
+            gateway = Gateway(registry, backend, model=self.profile.get('model', 'policy'),
+                              profiling=group_request.get('profiling', {}).get('settings'),
+                              profile_root=group_request.get('profiling', {}).get('root'),
+                              max_output_tokens=max_output_tokens)
+            server = make_server(gateway, host='0.0.0.0', port=0)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True,
+                                      name=f'hub-gateway-{task_id}')
+            thread.start()
 
-        advertised = f'http://{self.gateway_host}:{port}'
-        self.log(f'[ROLLOUT] gateway up at {advertised} (attempt {attempt_id})')
+            advertised = f'http://{self.gateway_host}:{port}'
+            self.log(f'[ROLLOUT] gateway up at {advertised} (attempt {attempt_id})')
 
         try:
-            from harborrl.rollout.harbor_job.coordinator import run_attempt
-            from harborrl.trajectories.native import Identity, RewardProfile, digest
+            with stage('rollout.hub.import_coordinator'):
+                from harborrl.rollout.harbor_job.coordinator import run_attempt
+                from harborrl.trajectories.native import Identity, RewardProfile, digest
 
-            identity = Identity(
-                run_id=run_id,
-                batch_id=group_request.get('batch_id', 'batch'),
-                group_id=group_id,
-                slot_id=slot_id,
-                attempt_id=attempt_id,
-                trajectory_id=group_request.get('trajectory_id', f'traj-{slot_id}'),
-                task_digest=group_request.get('task_digest', ''),
-                policy_version=group_request.get('policy_version', '1'),
-                harness_digest=digest(self.profile),
-                reward_digest=RewardProfile().digest,
-                sampling_digest=group_request.get('sampling_digest')
-                or sampling_digest_for(max_output_tokens, group_request.get('stop')),
-            )
+            with stage('rollout.hub.prepare_attempt'):
+                default_reward = RewardProfile()
+                identity = Identity(
+                    run_id=run_id,
+                    batch_id=group_request.get('batch_id', 'batch'),
+                    group_id=group_id,
+                    slot_id=slot_id,
+                    attempt_id=attempt_id,
+                    trajectory_id=group_request.get('trajectory_id', f'traj-{slot_id}'),
+                    task_digest=group_request.get('task_digest', ''),
+                    policy_version=group_request.get('policy_version', '1'),
+                    harness_digest=digest(self.profile),
+                    reward_digest=default_reward.digest,
+                    sampling_digest=group_request.get('sampling_digest')
+                    or sampling_digest_for(max_output_tokens, group_request.get('stop')),
+                )
 
-            sandbox = group_request.get('sandbox') or None
-            reward_profile = RewardProfile(
-                **group_request['reward_profile']) if group_request.get('reward_profile') else RewardProfile()
+                sandbox = group_request.get('sandbox') or None
+                reward_profile = RewardProfile(
+                    **group_request['reward_profile']) if group_request.get('reward_profile') else default_reward
 
             ir = asyncio.run(run_attempt(
                 identity,

@@ -18,6 +18,14 @@ Budget truncation for pinned Claude Code `2.1.141` requires matching session, lo
 
 Each Sandbox attempt leases capacity against `max_live_instances` and its image limit. `startup_concurrency` separately bounds simultaneous creation. Cross-host lock directories require shared-filesystem flock support. Failed slots cancel and await their siblings before recovery.
 
+### Overlap the local checksum with readiness
+
+For `installation.mode: offline_binary`, set `overlap_binary_checksum: true` at the top level of the trusted Sandbox YAML. Omit it or set it to `false` for the original serial check. The runtime digest covers the setting. Agent and model inputs cannot enable it.
+
+After recording creation, the runner starts one local SHA-256 read for that attempt while Harbor checks readiness. Installation waits for any remaining read and rejects a changed file, installation lock or sandbox owner. The uploaded checksum and CLI version checks still run. Cancellation signals the reader to stop between 1 MiB blocks. An in-flight file read may finish. Enable this only when local storage can handle the concurrent reads.
+
+This can reduce time from readiness to installation. It leaves the readiness probe, authentication, retry cadence and deadlines intact. Each process owns its own attempt. No sandbox or checksum crosses attempts, and no model request starts early. Independent deletion evidence still gates capacity release.
+
 ## Qwen tool JSON on native Hub workers
 
 Set `HARBORRL_HUB_INVALID_TOOL_JSON=verbatim_text` in the environment of each live **rollout puller** before starting it. Keep the setting fixed across a run. The default is `strict`. Other values fail configuration. Actor settings and task or model payloads cannot enable this behavior. The switch applies to the worker's Qwen SGLang backend only.

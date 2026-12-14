@@ -89,6 +89,7 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
         self._startup_transport = None
         self._startup_reservation = None
         self._startup_requests = 0
+        self._pending_checksum = None
         self.record = {'runtime_digest': digest(sandbox_config),
                        'image': binding['image'], 'sandbox_id': None, 'state': 'pending', 'events': []}
         super().__init__(*args, domain=self.cfg['domain'], api_key=read_credential(self.cfg),
@@ -196,6 +197,10 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
             self.record['sandbox_id'] = sandbox.id
             self.record_state('created')
             try:
+                if self.cfg.get('overlap_binary_checksum') is True:
+                    from harborrl.harnesses.offline_claude import PendingChecksum
+
+                    self._pending_checksum = PendingChecksum(self.cfg['installation'], sandbox)
                 with Span('harbor.environment.wait_ready'):
                     await asyncio.wait_for(self._wait_until_ready(sandbox), self.cfg['create_timeout_s'])
                 self.record_state('ready')
@@ -237,6 +242,9 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
             await self.release_startup()
 
     async def stop(self, delete=True):
+        if getattr(self, '_pending_checksum', None) is not None:
+            self._pending_checksum.cancel()
+            self._pending_checksum = None
         if self._sandbox is None:
             if self._startup_transport is not None:
                 await self._startup_transport.aclose()

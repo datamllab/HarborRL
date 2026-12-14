@@ -35,7 +35,8 @@ def load_sandbox(path):
                 'cleanup_timeout_s': 120, 'max_live_instances': 2, 'startup_concurrency': 1,
                 'adapter': 'harborrl.rollout.harbor_job.environments.opensandbox:ManagedOpenSandboxEnvironment',
                 'options': {}, 'installation': None}
-    if not isinstance(cfg, dict) or not required <= set(cfg) or set(cfg) - required - defaults.keys():
+    # Keep existing runtime digests stable when the deployment omits the switch.
+    if not isinstance(cfg, dict) or not required <= set(cfg) or set(cfg) - required - defaults.keys() - {'overlap_binary_checksum'}:
         raise ValueError('invalid sandbox configuration fields')
     cfg = {**defaults, **copy.deepcopy(cfg)}
     url = urlsplit(cfg['domain'])
@@ -80,6 +81,9 @@ def load_sandbox(path):
             task_digests.update(digests)
         images.add(binding['image'])
     install = cfg['installation']
+    overlap = cfg.get('overlap_binary_checksum', False)
+    if type(overlap) is not bool or (overlap and install is None):
+        raise ValueError('overlap_binary_checksum must be boolean and requires offline installation when enabled')
     if install is None:
         return cfg
     if not isinstance(install, dict) or set(install) != {'mode', 'version', 'binary', 'sha256'}:

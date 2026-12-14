@@ -78,7 +78,6 @@ DATA_ARGS=(
   --rollout-max-response-len "${ROLLOUT_MAX_RESPONSE_LEN}"
   --rollout-max-context-len "${ROLLOUT_MAX_CONTEXT_LEN}"
   --rollout-temperature 1
-  --num-steps-per-rollout "${N_SAMPLES}"
   --balance-data
   --rollout-generation-max-retries 0
   --rollout-generation-retry-initial-backoff 60
@@ -157,6 +156,7 @@ if [[ -n "${TRAINING_SEED}" ]]; then
               --sglang-enable-deterministic-inference)
 fi
 if [[ "${HARBORRL_EXECUTION_BACKEND:-harbor_job}" == "text_math" ]]; then
+  DATA_ARGS+=(--num-steps-per-rollout "${N_SAMPLES}")
   ADVANTAGE_MODULE=harborrl.backends.slime_v032.advantage
   LOSS_MODULE=harborrl.backends.slime_v032.loss
   case "${HARBORRL_MATH_ALGORITHM:-grpo}" in
@@ -187,6 +187,9 @@ if [[ "${HARBORRL_EXECUTION_BACKEND:-harbor_job}" == "text_math" ]]; then
     --custom-loss-function-path "${LOSS_MODULE}.loss_function"
     --rollout-data-postprocess-path harborrl.backends.slime_v032.postprocess.rollout_data_postprocess
   )
+else
+  # One update over all trajectories from all prompts in the rollout batch.
+  DATA_ARGS+=(--num-steps-per-rollout 1)
 fi
 if [[ -f "${RUN_DIR}/config/rollout_config.yaml" ]]; then
   CUSTOM_ARGS+=(--custom-config-path "${RUN_DIR}/config/rollout_config.yaml")

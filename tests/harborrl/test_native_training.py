@@ -279,7 +279,8 @@ def test_native_shell_dry_run_uses_official_v032_hooks(tmp_path, overrides, expe
     assert "--no-save-optim" not in command
     assert "--load /model" in command
     assert command.count(" --load ") == 1
-    assert "--num-steps-per-rollout 2" in command
+    assert arguments.count("--num-steps-per-rollout") == 1
+    assert arguments[arguments.index("--num-steps-per-rollout") + 1] == "1"
     assert "--use-kl-loss" not in command
     assert "harborrl.rollout.entrypoint.generate" not in command
 

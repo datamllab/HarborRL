@@ -4,6 +4,8 @@ from __future__ import annotations
 import ast
 import importlib
 import json
+import sys
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,10 +18,11 @@ from harborrl.backends.slime_v032.advantage import compute_advantages_and_return
 from harborrl.backends.slime_v032.converter import (
     STANDARD_FIELDS,
     convert_samples_to_train_data,
+    training_batch_from_samples,
 )
 from harborrl.backends.slime_v032.loss import (
-    LOSS_SCALE_CORRECTION,
     clipped_pg_loss_pure,
+    loss_function,
 )
 from harborrl.backends.slime_v032.postprocess import rollout_data_postprocess
 from harborrl.backends.slime_v032.rollout import generate_rollout, to_slime_samples
@@ -162,7 +165,7 @@ def test_converter_outputs_only_standard_fields(tmp_path):
     assert tuple(data) == STANDARD_FIELDS
     assert not any(key.startswith("native_") for key in data)
     assert len(data["tokens"]) == 7
-    assert data["rollout_ids"] == [4, 4, 4, 4, 5, 5, 5]
+    assert data["rollout_ids"] == [8, 9, 9, 9, 10, 10, 11]
     assert data["rollout_mask_sums"] == [2, 6, 6, 6, 4, 4, 2]
     negative = batch.groups[0].trajectories[0].advantage
     positive = batch.groups[0].trajectories[1].advantage
@@ -170,7 +173,7 @@ def test_converter_outputs_only_standard_fields(tmp_path):
     assert data["raw_reward"] == [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
     group_budget = {4: 0.0, 5: 0.0}
     for index, mask_sum in enumerate(data["rollout_mask_sums"]):
-        group_budget[data["rollout_ids"][index]] += sum(
+        group_budget[data["rollout_ids"][index] // 2] += sum(
             1.0 / (2 * mask_sum) for flag in data["loss_masks"][index] if flag
         )
     assert group_budget == {4: pytest.approx(1.0), 5: pytest.approx(1.0)}
@@ -235,7 +238,6 @@ def test_pure_clipped_loss_numerics():
         clipped_pg_loss_pure(new, old, advantages, [-weight for weight in weights])
     with pytest.raises(ValueError):
         clipped_pg_loss_pure(new, old, advantages, weights, epsilon=0.0)
-    assert LOSS_SCALE_CORRECTION == 1.0
 
 
 def test_postprocess_accepts_multiple_groups_and_partial_actor_shards(tmp_path):
@@ -411,7 +413,8 @@ def test_rollout_hook_locks_policy_version_and_keeps_groups_atomic(tmp_path, mon
     assert output.metrics["native_policy_version"] == "7"
     assert [len(group) for group in output.samples] == [4, 3]
     rollout_ids = {sample.rollout_id for group in output.samples for sample in group}
-    assert rollout_ids == {6, 7}
+    assert rollout_ids == {12, 13, 14, 15}
+    assert {sample.metadata["native_group_rollout_id"] for group in output.samples for sample in group} == {6, 7}
     assert all(
         sample.reward == {
             "score": sample.metadata["native_ir"]["evaluation"]["training_reward"]
@@ -516,3 +519,178 @@ def test_native_task_inspection_avoids_legacy_conversion_imports():
         'assert "harborrl.data.harbor.materializer" not in sys.modules'
     )
     subprocess.run([sys.executable, '-c', code], check=True)
+
+
+def ragged_groups(tmp_path, count):
+    groups = []
+    for number in range(count):
+        group = []
+        for rank, (slot, lengths) in enumerate([
+            ('01', [1]), ('1', [3, 2]), ('17', [2, 1, 4]), ('blue', [2, 3]),
+        ]):
+            reward = int(rank in (1, 3) or (number and rank == 2))
+            ir = make_ir(tmp_path, slot, reward, len(lengths))
+            for turn, length in zip(ir['turns'], lengths, strict=True):
+                turn.update(output_ids=[3] * length, logprobs=[-1.] * length)
+            group.append(reidentify(real_evidence(ir), group_id=f'group-{number}'))
+        groups.append(group)
+    return groups
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_native_schedule_is_stable_across_replay_and_turn_order(tmp_path, count):
+    groups = ragged_groups(tmp_path, count)
+    args = SimpleNamespace(n_samples_per_prompt=4, rollout_batch_size=count,
+                           num_steps_per_rollout=1, global_batch_size=count * 4)
+    batch = export_training_batch(groups, rollout_id_base=3)
+    nested = to_slime_samples(batch, groups, sample_factory=SimpleNamespace)
+    flat = [sample for group in nested for sample in group]
+    data = convert_samples_to_train_data(args, nested)
+    assert data == convert_samples_to_train_data(args, deepcopy(flat[1::2] + flat[::2]))
+    replay = [group[::-1] for group in groups]
+    replay_batch = export_training_batch(replay, rollout_id_base=3)
+    assert data == convert_samples_to_train_data(args, to_slime_samples(
+        replay_batch, replay, sample_factory=SimpleNamespace))
+    assert data['rollout_ids'] == [s.rollout_id for s in flat]
+    assert list(dict.fromkeys(data['rollout_ids'])) == list(range(12, 12 + args.global_batch_size))
+    assert data['rollout_mask_sums'] == [1, 5, 5, 7, 7, 7, 5, 5] * count
+    assert data['response_lengths'] == [1, 3, 2, 2, 1, 4, 2, 3] * count
+    assert data['rewards'][:8] == [-.5, .5, .5, -.5, -.5, -.5, .5, .5]
+    if count == 2:
+        assert data['rewards'][8:] == [-.75] + [.25] * 7
+    rebuilt, _ = training_batch_from_samples(args, flat[::-1])
+    for index, group in enumerate(rebuilt.groups):
+        assert {unit.rollout_id for unit in group.trajectories} == {3 + index}
+    assert data == convert_samples_to_train_data(args, fake_samples(batch, groups)[::-1])
+    for rank in range(2):
+        shard = {key: values[rank::2] for key, values in data.items()}
+        rollout_data_postprocess(args, 0, shard)
+    drift = deepcopy(data)
+    drift['rollout_mask_sums'][1] += 1
+    with pytest.raises(ValueError, match='mask sum'):
+        rollout_data_postprocess(args, 0, drift)
+    overweight = {key: values[:1] * 2 for key, values in data.items()}
+    with pytest.raises(ValueError, match='budget'):
+        rollout_data_postprocess(args, 0, overweight)
+
+
+def test_native_schedule_rejects_mixed_missing_and_forged_ids(tmp_path):
+    groups = native_groups(tmp_path)
+    batch = export_training_batch(groups)
+    args = SimpleNamespace(n_samples_per_prompt=2, rollout_batch_size=2)
+    first, second = to_slime_samples(batch, groups, sample_factory=SimpleNamespace)
+    legacy = fake_samples(batch, groups)
+    with pytest.raises(ValueError, match='rollout_batch_size'):
+        convert_samples_to_train_data(args, first)
+    with pytest.raises(ValueError, match='complete group'):
+        convert_samples_to_train_data(args, first[1:] + second)
+    with pytest.raises(ValueError, match='duplicate native turn'):
+        convert_samples_to_train_data(args, first + second + first[:1])
+    with pytest.raises(ValueError, match='mixed native'):
+        convert_samples_to_train_data(args, first + legacy[len(first):])
+    for target, forged in [(0, 1), (1, 0), (2, 2), (3, None), (4, False)]:
+        samples = deepcopy(first + second)
+        samples[target].rollout_id = forged
+        with pytest.raises(ValueError, match='rollout id'):
+            convert_samples_to_train_data(args, samples)
+    for sample in second:
+        sample.metadata['native_group_rollout_id'] = 0
+        sample.rollout_id -= 2
+    with pytest.raises(ValueError, match='distinct native groups'):
+        convert_samples_to_train_data(args, first + second)
+    for sample in legacy:
+        sample.rollout_id = 0
+    with pytest.raises(ValueError, match='distinct native groups'):
+        convert_samples_to_train_data(args, legacy)
+    with pytest.raises(ValueError, match='native IR metadata'):
+        to_slime_samples(batch, groups[::-1], sample_factory=SimpleNamespace)
+
+
+@pytest.mark.parametrize('size,steps', [(1, None), (3, None), (6, None), (8, None), (2, 1), (2, 3), (0, 0)])
+def test_native_schedule_rejects_split_groups_and_dropped_tails(tmp_path, size, steps):
+    groups = native_groups(tmp_path)
+    args = SimpleNamespace(n_samples_per_prompt=2, rollout_batch_size=2,
+                           global_batch_size=size, num_steps_per_rollout=steps)
+    with pytest.raises(ValueError, match='global_batch_size|num_steps_per_rollout'):
+        convert_samples_to_train_data(args, fake_samples(export_training_batch(groups), groups))
+
+
+def test_native_batch_preflight_and_math_isolation():
+    from harborrl.backends.slime_v032.placement import validate
+
+    env = dict(ACTOR_GPUS='2', ROLLOUT_GPUS='2', NUM_GPUS='4', TP_SIZE='2', ROLLOUT_NUM_GPUS_PER_ENGINE='2')
+    argv = ('--actor-num-nodes 1 --actor-num-gpus-per-node 2 --rollout-num-gpus 2 --num-gpus-per-node 4 '
+            '--tensor-model-parallel-size 2 --rollout-num-gpus-per-engine 2 --rollout-batch-size 2 '
+            '--n-samples-per-prompt 4 --num-steps-per-rollout 1').split()
+    validate(argv, env)
+    validate([*argv, '--global-batch-size=8'], env)
+    for flag in ('--global-batch-size=4', '--num-steps-per-rollout=4', '--calculate-per-token-loss'):
+        with pytest.raises(SystemExit):
+            validate([*argv, flag], env)
+    validate([*argv, '--num-steps-per-rollout=4', '--calculate-per-token-loss'],
+             {**env, 'HARBORRL_EXECUTION_BACKEND': 'text_math'})
+
+
+@pytest.mark.parametrize('group_count,steps,dp,microbatches', [(1, 1, 1, 1), (2, 1, 2, 3), (2, 2, 2, 2)])
+def test_native_outer_reduction_matches_nested_means_and_gradients(
+    tmp_path, monkeypatch, group_count, steps, dp, microbatches,
+):
+    torch = pytest.importorskip('torch')
+    groups = ragged_groups(tmp_path, group_count)
+    batch = export_training_batch(groups)
+    args = SimpleNamespace(n_samples_per_prompt=4, rollout_batch_size=group_count, eps_clip=.2,
+                           num_steps_per_rollout=steps, global_batch_size=4 * group_count // steps)
+    samples = to_slime_samples(batch, groups, sample_factory=SimpleNamespace)
+    data = convert_samples_to_train_data(args, samples[::-1])
+    compute_advantages_and_returns(args, data)
+    for field in ('rollout_log_probs', 'advantages', 'loss_masks'):
+        data[field] = [torch.tensor(row, dtype=torch.float64) for row in data[field]]
+    old = torch.cat(data['rollout_log_probs'])
+    ratios = torch.linspace(.78, 1.23, old.numel() // group_count, dtype=old.dtype).repeat(group_count)
+    current = (old + ratios.log()).requires_grad_()
+    turns = current.split(data['response_lengths'])
+    monkeypatch.setitem(sys.modules, 'slime.backends.megatron_utils.loss', SimpleNamespace(
+        get_log_probs_and_entropy=lambda logits, **kw: (None, {'log_probs': logits.split(kw['response_lengths'])})))
+
+    # Independent reference from the neutral group structure, without Slime IDs or mask sums.
+    offset = 0
+    reference = []
+    for group in batch.groups:
+        trajectories = []
+        for unit in group.trajectories:
+            end = offset + unit.token_count
+            ratio = (current[offset:end] - old[offset:end]).exp()
+            trajectories.append(torch.maximum(-unit.advantage * ratio,
+                                              -unit.advantage * ratio.clamp(.8, 1.2)).mean())
+            offset = end
+        reference.append(torch.stack(trajectories).mean())
+    assert offset == old.numel()
+    groups_per_step = group_count // steps
+    step_size = args.global_batch_size
+    all_ids = list(dict.fromkeys(data['rollout_ids']))
+    assert len(all_ids) == steps * step_size
+    for step in range(steps):
+        ids = all_ids[step * step_size:(step + 1) * step_size]
+        rows = [i for i, rid in enumerate(data['rollout_ids']) if rid in ids]
+        ranks = []
+        group_mass = 0.
+        for rank in range(dp):
+            shard = rows[rank::dp]
+            local = []
+            for mb in range(microbatches):
+                indices = shard[mb::microbatches]
+                part = {key: [values[i] for i in indices] for key, values in data.items()}
+                part.update(unconcat_tokens=part['tokens'], total_lengths=list(map(len, part['tokens'])))
+                loss, metrics = loss_function(args, part, torch.cat([turns[i] for i in indices]), None)
+                group_mass += metrics['native_group_count'].item()
+                local.append(loss * microbatches / step_size * dp)
+            ranks.append(torch.stack(local).mean())
+        actual = torch.stack(ranks).mean()
+        expected = torch.stack(reference[step * groups_per_step:(step + 1) * groups_per_step]).mean()
+        assert group_mass == pytest.approx(groups_per_step)
+        assert abs(expected.item()) > 1e-4
+        torch.testing.assert_close(actual, expected, atol=1e-8, rtol=1e-6)
+        grad, = torch.autograd.grad(actual, current, retain_graph=True)
+        target, = torch.autograd.grad(expected, current)
+        assert target.abs().sum() > .01
+        torch.testing.assert_close(grad, target, atol=1e-8, rtol=1e-6)

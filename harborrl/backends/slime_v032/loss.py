@@ -3,13 +3,9 @@ from __future__ import annotations
 
 import math
 
+from harborrl.backends.slime_v032.scheduling import uses_math_groups
 from harborrl.export.validate import token_weight
 from harborrl.trajectories.native import finite
-
-# The pinned Slime scheduler counts distinct rollout ids, one per group.
-# Its outer microbatch/DP scaling therefore averages these group-weighted
-# sums over groups, with no additional group-size correction.
-LOSS_SCALE_CORRECTION = 1.0
 
 
 def _validate_loss_inputs(new_logprobs, old_logprobs, advantages, weights, epsilon):
@@ -101,11 +97,17 @@ def loss_function(args, batch, logits, unused_reducer):
         loss_masks,
     )
     weight_sum = (weights * loss_masks.to(device=weights.device, dtype=weights.dtype)).sum()
+    # Slime divides the accumulated sum by trajectories for native training,
+    # but by groups for text math. Keep the neutral 1/(group_size * tokens)
+    # weights and compensate only for the change of outer denominator.
+    math_groups = uses_math_groups(args)
+    if not math_groups:
+        loss = loss * group_size
     metrics = {
         "native_pg_loss": loss.detach(),
         "native_weight_sum": weight_sum.detach(),
         "native_token_count": loss_masks.sum().detach(),
-        "native_group_count": weight_sum.detach().round(),
+        "native_group_count": weight_sum.detach().round() if math_groups else weight_sum.detach(),
     }
     from harborrl.consistency.config import environment
     if environment()["mode"] != "off":
@@ -114,5 +116,5 @@ def loss_function(args, batch, logits, unused_reducer):
         metrics["consistency_backend_abs_sum"] = ((p0 - old_logprobs).abs() * loss_masks).sum()
         metrics["consistency_update_abs_sum"] = ((current - p0).abs() * loss_masks).sum()
         metrics["consistency_valid_tokens"] = loss_masks.sum().detach()
-    return loss * LOSS_SCALE_CORRECTION, metrics
+    return loss, metrics
 

@@ -85,6 +85,7 @@ def launch_plan(config):
         'HARBORRL_SKIP_GLOBAL_CLEANUP': '1', 'SLIME_RAY_PLACEMENT_GPU_PROBE': '1',
         'PYTORCH_CUDA_ALLOC_CONF': ('max_split_size_mb:2048' if c['deployment']['layout'] == 'colocate'
                                     else 'max_split_size_mb:2048,expandable_segments:True'),
+        'HARBORRL_EXECUTION_BACKEND': 'harbor_job',
         'HARBORRL_NATIVE_ROLLOUT': '1',
         'HARBORRL_NATIVE_SLIME_CONTRACT': runtime_contract_id(c['training']['backend_contract']),
         'HARBORRL_NATIVE_RUNNER_WORKERS': json.dumps(c['harbor']['workers']),

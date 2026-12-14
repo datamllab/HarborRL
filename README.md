@@ -48,6 +48,7 @@ HarborRL is a lightweight framework for training tool-using agents on verifiable
 HarborRL organizes training around **Models × Algorithms × Tasks × Harnesses (MATH)**. The Harbor ecosystem spans **200+** tasks and **40+** harnesses. These counts do not imply that every training combination has been verified.
 
 - The [native registry](harborrl/math_registry.py) covers Qwen (`qwen`), GRPO (`grpo`), the `native_harbor` and `harbor_jsonl` task providers, and Claude Code (`claude_code`).
+- Native GRPO makes one update per rollout batch of `sampling.groups_per_batch × sampling.group_size` trajectories. All turns of a trajectory share one Slime rollout ID. The loss averages response tokens within each trajectory, trajectories within each group, then groups within the batch.
 - For math, use the separate [`text_math` configuration](examples/math/train.yaml). It defaults to GRPO. DAPO and OPD require their own algorithm settings.
 
 ## Quick Start

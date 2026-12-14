@@ -48,6 +48,7 @@ HarborRL 是一个轻量级框架，用于在可验证、可沙箱隔离的任�
 HarborRL 按 **Models × Algorithms × Tasks × Harnesses (MATH)** 四个维度组织训练。Harbor 生态涵盖 **200+** 个任务和 **40+** 个 harness，这些数字不代表所有训练组合都已验证。
 
 - [原生注册表](harborrl/math_registry.py)目前包含 Qwen（`qwen`）、GRPO（`grpo`）、任务提供方 `native_harbor` 和 `harbor_jsonl`，以及 Claude Code（`claude_code`）。
+- 原生 GRPO 每个 rollout batch 更新一次，包含 `sampling.groups_per_batch × sampling.group_size` 条轨迹。同一轨迹的所有轮次共用一个 Slime rollout ID。损失先对每条轨迹的响应 token 求平均，再对组内轨迹求平均，最后对批内各组求平均。
 - 数学任务使用独立的 [`text_math` 配置](examples/math/train.yaml)。示例默认使用 GRPO，切换到 DAPO 或 OPD 需补充对应的算法配置。
 
 ## 快速开始

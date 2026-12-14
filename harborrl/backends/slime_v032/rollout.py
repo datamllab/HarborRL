@@ -13,6 +13,7 @@ import os
 import time
 from pathlib import Path
 
+from harborrl.backends.slime_v032.scheduling import trajectory_ids, validate_native_schedule
 from harborrl.backends.slime_v032.versions import lock_policy_version
 from harborrl.export.native import export_training_batch
 from harborrl.rollout.runtime import (
@@ -26,7 +27,7 @@ from harborrl.rollout.runtime import (
     runtime,
     task_entry,
 )
-from harborrl.trajectories.native import canonical_sampling
+from harborrl.trajectories.native import Identity, canonical_sampling
 from harborrl.profiling import Span, emit_event, profiled
 from harborrl.profiling.inference import attach_sample
 
@@ -421,13 +422,20 @@ def to_slime_samples(batch, ir_groups=None, *, sample_factory=None):
             ir["identity"]["trajectory_id"]: ir
             for ir in (trajectories or [])
         }
+        if (len(by_id) != group.group_size or len(trajectories) != group.group_size
+                or any(unit.trajectory_id not in by_id for unit in group.trajectories)
+                or any(Identity(**ir["identity"]).group_key != group.group_key for ir in trajectories)):
+            raise ValueError("Slime turn samples require native IR metadata")
+        ids = trajectory_ids(group.trajectories[0].rollout_id, trajectories)
         group_samples = []
-        for unit in group.trajectories:
+        for unit in sorted(group.trajectories, key=lambda unit: ids[unit.trajectory_id]):
+            ir = by_id[unit.trajectory_id]
+            turns = ir.get("policy_turns", ir.get("turns", []))
             for span in unit.turns:
                 group_samples.append(sample_factory(
                     group_index=group_index,
                     index=index,
-                    rollout_id=unit.rollout_id,
+                    rollout_id=ids[unit.trajectory_id],
                     tokens=list(span.tokens),
                     response_length=span.response_length,
                     response="native Harbor trial",
@@ -436,19 +444,15 @@ def to_slime_samples(batch, ir_groups=None, *, sample_factory=None):
                     rollout_log_probs=list(span.old_logprobs),
                     weight_versions=[span.policy_version],
                     metadata={
-                        "native_ir": by_id.get(unit.trajectory_id),
+                        "native_ir": ir,
+                        "native_group_rollout_id": unit.rollout_id,
                         "native_turn": span.turn_index,
                     },
                 ))
                 index += 1
-                ir = by_id.get(unit.trajectory_id)
-                if ir:
-                    turns = ir.get("policy_turns", ir.get("turns", []))
-                    if span.turn_index < len(turns):
-                        attach_sample(group_samples[-1], turns[span.turn_index].get("profile_metrics"))
+                if span.turn_index < len(turns):
+                    attach_sample(group_samples[-1], turns[span.turn_index].get("profile_metrics"))
         output.append(group_samples)
-    if any(sample.metadata.get("native_ir") is None for group in output for sample in group):
-        raise ValueError("Slime turn samples require native IR metadata")
     return output
 
 
@@ -497,6 +501,7 @@ def generate_rollout(
         raise ValueError("native rollout requires a positive rollout batch size")
     if type(expected_size) is not int or expected_size < 2:
         raise ValueError("native rollout requires a complete group size")
+    validate_native_schedule(args, batch_size, expected_size)
     with Span("rollout.data_fetch"):
         groups = [list(group) for group in data_source.get_samples(batch_size)]
     if len(groups) != batch_size:

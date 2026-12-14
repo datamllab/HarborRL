@@ -3,6 +3,8 @@ import argparse
 import os
 import sys
 
+from harborrl.backends.slime_v032.scheduling import validate_native_schedule
+
 
 def validate(argv, env):
     parser = argparse.ArgumentParser(prog="Slime placement preflight", add_help=False)
@@ -16,10 +18,24 @@ def validate(argv, env):
     }
     for flag in expected:
         parser.add_argument(flag, type=int, required=True)
+    native = env.get("HARBORRL_EXECUTION_BACKEND", "harbor_job") != "text_math"
+    if native:
+        parser.add_argument("--rollout-batch-size", type=int, required=True)
+        parser.add_argument("--n-samples-per-prompt", type=int, required=True)
+        parser.add_argument("--num-steps-per-rollout", type=int, required=True)
+        parser.add_argument("--global-batch-size", type=int)
+        parser.add_argument("--calculate-per-token-loss", action="store_true")
     parser.add_argument("--colocate", action="count", default=0)
     parser.add_argument("--debug-train-only", "--debug-rollout-only", action="store_true", dest="debug")
     parser.add_argument("--rollout-external-engine-addrs", nargs="*")
     args, _ = parser.parse_known_args(argv)
+    if native:
+        if args.num_steps_per_rollout != 1:
+            parser.error("native training requires one update per rollout batch")
+        try:
+            validate_native_schedule(args, args.rollout_batch_size, args.n_samples_per_prompt)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.debug or args.rollout_external_engine_addrs is not None:
         parser.error("remove debug-only or external rollout options from the model preset for native training")
     for flag, value in expected.items():

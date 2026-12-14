@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 import os
+
+from harborrl.backends.slime_v032.scheduling import uses_math_groups
 from harborrl.profiling import profiled
 
 REQUIRED_FIELDS = (
@@ -70,10 +72,12 @@ def _validate_rollout_data(args, rollout_id, rollout_data):
                 if (value.ndim != 1 or value.numel() != rollout_data['response_lengths'][index]
                         or not torch.isfinite(value).all() or value.requires_grad):
                     raise ValueError('PRM advantages and returns must be aligned finite detached token tensors')
-    group_weights = {}
+    math_groups = uses_math_groups(args)
+    trajectory_totals = {}
+    rollout_weights = {}
     for index in range(count):
-        group_id = _integer_scalar(rollout_data["rollout_ids"][index])
-        if group_id is None or group_id < 0:
+        rid = _integer_scalar(rollout_data["rollout_ids"][index])
+        if rid is None or rid < 0:
             raise ValueError("invalid native rollout id")
         response_length = _integer_scalar(rollout_data["response_lengths"][index])
         mask = rollout_data["loss_masks"][index]
@@ -100,17 +104,18 @@ def _validate_rollout_data(args, rollout_id, rollout_data):
             raise ValueError("invalid native rollout mask sum")
         if truncated is None or truncated not in (0, 1):
             raise ValueError("invalid native truncated flag")
-        group_weights.setdefault(group_id, []).append(
+        if not math_groups and trajectory_totals.setdefault(rid, mask_sum) != mask_sum:
+            raise ValueError(f"inconsistent native rollout mask sum for trajectory {rid}")
+        rollout_weights.setdefault(rid, []).append(
             sum(1 for flag in mask if flag) / (group_size * mask_sum)
         )
-    # Actor shards may contain partial groups; each group has its own unit budget.
-    for group_id, weights in group_weights.items():
+    # A shard may contain just one turn. Each native ID owns 1/group_size
+    # of its group's budget, while text math still sends a whole group per ID.
+    budget = 1.0 if math_groups else 1.0 / group_size
+    for rid, weights in rollout_weights.items():
         local_weight_sum = math.fsum(weights)
-        if not math.isfinite(local_weight_sum) or local_weight_sum > 1.0 + 1e-9:
-            raise ValueError(
-                f"native local weights exceed the one-per-group budget for rollout id "
-                f"{group_id}: {local_weight_sum}"
-            )
+        if not math.isfinite(local_weight_sum) or local_weight_sum > budget + 1e-9:
+            raise ValueError(f"native local weights exceed budget for rollout id {rid}: {local_weight_sum}")
 
 
 @profiled("training.postprocess")

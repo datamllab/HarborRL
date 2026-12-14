@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -139,6 +140,29 @@ class RewardProfile:
                 "reward_profile_digest": self.digest}
 
 
+def _valid_verbatim_turn(turn):
+    # Recheck the syntax classification even when a producer rehashed the IR.
+    from harborrl.gateway.messages import ProtocolError, parse_qwen_output
+
+    text = turn.get("model_output_text")
+    response = turn["response"]
+    content = [{"type": "text", "text": text}]
+    if (not isinstance(text, str) or response.get("content") != content
+            or response.get("id") != turn["response_id"] or response.get("role") != "assistant"
+            or turn.get("finish_reason") != "end_turn" or response.get("stop_reason") != "end_turn"
+            or response.get("stop_sequence") is not None or turn.get("unavailable_tool_calls") != []
+            or turn.get("tool_rejection_ref") or turn.get("consumed_content_digest") != digest(content)
+            or not re.fullmatch(r".+#sha256=[a-f0-9]{64}", turn.get("consumption_ref", ""))
+            or not re.fullmatch(r"[a-f0-9]{64}", turn.get("serving_output_digest", ""))):
+        return False
+    tools = [{"function": {"name": item["name"]}} for item in turn["client_request"].get("tools", [])]
+    try:
+        parse_qwen_output(text, response_id=turn["response_id"], tools=tools, allow_unknown_tools=True)
+    except ProtocolError as exc:
+        return bool(exc.verbatim_reason and exc.verbatim_reason == turn.get("verbatim_reason"))
+    return False
+
+
 def validate_turn(turn, identity, trial_id):
     errors = []
     for key in ("request_id", "response_id", "engine_id", "tokenizer_digest", "template_digest"):
@@ -210,6 +234,13 @@ def validate_v2(ir):
             errors.append("duplicate_response")
         for turn in turns:
             errors.extend(validate_turn(turn, identity, trial))
+            content = turn["response"].get("content", [])
+            if "verbatim_reason" in turn or "consumed_content_digest" in turn or (
+                    "model_output_text" in turn and any(
+                        b.get("type") == "text" and "<tool_call>" in b.get("text", "") for b in content)):
+                if (turn is not turns[-1] or ir.get("termination") != "completed"
+                        or not _valid_verbatim_turn(turn)):
+                    errors.append("verbatim_tool_json_evidence")
         if len({(t["tokenizer_digest"], t["template_digest"]) for t in turns}) != 1:
             errors.append("mixed_tokenizer_template")
         if ir.get("termination") not in ("completed", "budget_truncated"):

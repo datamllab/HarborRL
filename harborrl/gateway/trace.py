@@ -137,6 +137,9 @@ class TraceRegistry:
         with self.lock:
             aid = self.authenticate(token)
             state = self.attempts[aid]
+            if state["turns"] and state["turns"][-1].get("verbatim_reason"):
+                state["errors"].append("generation_after_verbatim_end_turn")
+                raise ValueError("verbatim response already ended the attempt")
             if state["pending"]:
                 state["errors"].append("concurrent_or_auxiliary_generation")
                 raise ValueError("only one policy generation per attempt may be in flight")
@@ -240,14 +243,19 @@ class TraceRegistry:
             if turn["delivery"] not in ("sent", "consumed_confirmed"):
                 raise ValueError("consumed response differs or delivery is unknown")
             normalization = {}
-            if digest(turn['response']['content']) != digest(content):
+            content_digest = digest(content)
+            if digest(turn['response']['content']) != content_digest:
+                if turn.get('verbatim_reason'):
+                    raise ValueError('consumed response differs from verbatim text')
                 try:
                     normalization = {'tool_defaults': consumed_tool_defaults(turn, content)}
                 except ValueError:
                     normalization = {'tool_normalization': consumed_cli_tool_inputs(turn, content, cli_version)}
             publish(state["root"] / "consumption" / f"{response_id}.json", {
-                "response_id": response_id, "content_digest": digest(content), "evidence_ref": evidence_ref,
+                "response_id": response_id, "content_digest": content_digest, "evidence_ref": evidence_ref,
                 **normalization})
+            if turn.get('verbatim_reason'):
+                turn['consumed_content_digest'] = content_digest
             if normalization:
                 for kind, proof in normalization.items():
                     turn['consumption_' + kind] = proof

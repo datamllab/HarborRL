@@ -18,6 +18,14 @@
 
 每次 Sandbox 尝试都要取得容量租约，同时占用 `max_live_instances` 总配额和对应镜像配额。`startup_concurrency` 单独限制并发创建数。跨主机锁目录需要共享文件系统支持 flock。槽位失败后，先取消并等待同组其余任务结束，再决定是否恢复。
 
+## 原生 Hub 执行器的 Qwen 工具 JSON 策略
+
+启动前，在每个真实 **rollout puller** 进程的环境中设置 `HARBORRL_HUB_INVALID_TOOL_JSON=verbatim_text`，同一轮训练保持一致。默认值为 `strict`，其他值会触发配置错误。仅在 actor 上设置无效，任务请求或模型输出也不能开启此策略。开关只作用于执行器创建的 Qwen SGLang 后端。
+
+仅当原始 logprob 已审计、权重版本匹配、token 证据完整、解码文本逐字一致且正常 `stop` 时，才允许把一个闭合 `<tool_call>` 内的 JSON 语法错误作为单个原文文本块结束本轮。块外只允许空白，块内须为括号和引号配对的对象。显式匹配的停止标记须为末尾 EOS token。混合动作、嵌套标记、思考块、截断、非有限数、字段结构错误和证据不一致仍会拒绝。合法调用仍生成 `tool_use`。
+
+执行器保留全部原文及空白、token ID、logprob、服务输出摘要和采样设置，不执行文本内的工具，不补造结果，也不重采。封存的回合记录 `verbatim_reason=qwen_tool_json_syntax` 和实际消费内容摘要。开启性能分析时，`inference.invalid_tool_json.verbatim_text` 事件的属性仅含原因。原生会话必须逐字确认最终内容，奖励仍由验证器决定，导出仍要求完整组。
+
 <a id="runtime-recovery"></a>
 
 ## 封存尝试与恢复运行环境

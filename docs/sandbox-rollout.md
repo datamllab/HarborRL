@@ -18,6 +18,14 @@ Budget truncation for pinned Claude Code `2.1.141` requires matching session, lo
 
 Each Sandbox attempt leases capacity against `max_live_instances` and its image limit. `startup_concurrency` separately bounds simultaneous creation. Cross-host lock directories require shared-filesystem flock support. Failed slots cancel and await their siblings before recovery.
 
+## Qwen tool JSON on native Hub workers
+
+Set `HARBORRL_HUB_INVALID_TOOL_JSON=verbatim_text` in the environment of each live **rollout puller** before starting it. Keep the setting fixed across a run. The default is `strict`. Other values fail configuration. Actor settings and task or model payloads cannot enable this behavior. The switch applies to the worker's Qwen SGLang backend only.
+
+With audited raw logprobs, a matching weight version, complete token evidence and exact decoded text, a normal `stop` may end the turn as a single literal text block. This requires a JSON syntax error inside one closed `<tool_call>` with only whitespace outside and a balanced object inside. An explicit stop match must be the final EOS token. Mixed actions, nested markers, thinking, truncation, nonfinite numbers, schema errors and inconsistent evidence remain errors. Valid calls still produce `tool_use`.
+
+The worker preserves the entire output including whitespace, token IDs, logprobs, serving digest and sampling settings. It executes no tool for this text and adds no result or retry. The sealed turn records `verbatim_reason=qwen_tool_json_syntax` and the consumed content digest. With profiling enabled, `inference.invalid_tool_json.verbatim_text` reports only the reason in its attributes. The native session must confirm the exact final content. The verifier supplies the reward and export still requires a complete group.
+
 <a id="runtime-recovery"></a>
 
 ## Seal attempts and recover the runtime

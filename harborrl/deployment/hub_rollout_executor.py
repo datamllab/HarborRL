@@ -63,6 +63,9 @@ class RolloutExecutor:
 
     def __init__(self, *, run_root, task_path, profile, runner_python, source_dir,
                  gateway_host=None, tracing=True, log=print):
+        self.invalid_tool_json = os.environ.get('HARBORRL_HUB_INVALID_TOOL_JSON', 'strict')
+        if self.invalid_tool_json not in ('strict', 'verbatim_text'):
+            raise ValueError('HARBORRL_HUB_INVALID_TOOL_JSON must be strict or verbatim_text')
         self.run_root = Path(run_root)
         self.task_path = Path(task_path)
         self.profile = profile
@@ -143,7 +146,7 @@ class RolloutExecutor:
                 endpoint, tokenizer, model.adapter,
                 tokenizer_digest=tok_digest, template_digest=tpl_digest,
                 max_context=group_request.get('max_context', 32768),
-                audited_raw_logprobs=audited)
+                audited_raw_logprobs=audited, invalid_tool_json=self.invalid_tool_json)
 
         max_output_tokens = group_request.get('max_output_tokens', 8192)
         gateway = Gateway(registry, backend, model=self.profile.get('model', 'policy'),

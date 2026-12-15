@@ -7,7 +7,7 @@ import os
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import timedelta
 from pathlib import Path
 
@@ -135,7 +135,8 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
         return SandboxStartupTransport(self.cfg['domain'].rstrip('/') + '/v1', allocated,
                                        on_request=self.record_request)
 
-    def __init__(self, *args, sandbox_config, binding, evidence_dir, startup_dir, gateway_url=None, **kwargs):
+    def __init__(self, *args, sandbox_config, binding, evidence_dir, startup_dir, gateway_url=None,
+                 admission_id=None, **kwargs):
         self.validate_config(sandbox_config)
         self.cfg, self.binding = sandbox_config, binding
         self.evidence = Path(evidence_dir)
@@ -147,6 +148,8 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
         self._pending_checksum = None
         self.record = {'runtime_digest': digest(sandbox_config),
                        'image': binding['image'], 'sandbox_id': None, 'state': 'pending', 'events': []}
+        if admission_id is not None:
+            self.record['admission_id'] = admission_id
         super().__init__(*args, domain=self.cfg['domain'], api_key=read_credential(self.cfg),
                          protocol=self.cfg['protocol'], use_server_proxy=True,
                          ready_timeout_sec=self.cfg['create_timeout_s'],
@@ -197,7 +200,9 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
         if self._startup_reservation is not None:
             raise RuntimeError('Sandbox startup slot already reserved')
         self.record_state('waiting')
-        reservation = startup_slot(self.startup_dir, self.cfg['startup_concurrency'])
+        # Hub already reserved startup together with live and per-image capacity.
+        reservation = (nullcontext() if 'admission_id' in self.record else
+                       startup_slot(self.startup_dir, self.cfg['startup_concurrency']))
         with Span('harbor.environment.wait_startup_slot'):
             await reservation.__aenter__()
         self._startup_reservation = reservation
@@ -234,6 +239,9 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
             await self.reserve_startup()
         try:
             await self.validate_binding()
+            if 'admission_id' in self.record:
+                # One allocation per lease, even if Harbor retries start on this trial.
+                (self.evidence / 'sandbox-creating').touch(exist_ok=False)
             self.record_state('creating')
             def allocated(sandbox_id):
                 self.record['sandbox_id'] = sandbox_id
@@ -270,6 +278,8 @@ class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
                 with Span('harbor.environment.wait_ready'):
                     await asyncio.wait_for(self._wait_until_ready(sandbox), self.cfg['create_timeout_s'])
                 self.record_state('ready')
+                if 'admission_id' in self.record:
+                    publish(self.evidence / 'sandbox-ready.json', {'admission_id': self.record['admission_id']})
                 return sandbox
             except BaseException as exc:  # noqa: BLE001 - cleanup before redacting SDK errors
                 self.startup_failed('readiness', exc)

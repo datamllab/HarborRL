@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import importlib.metadata
 import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -99,9 +100,11 @@ async def _execute(request, emit, read_command):
     publish(root / "manifest.json", {"identity": identity.to_dict(), "task": inspection,
                                      "profile": request["profile"], "gateway_url": request["gateway_url"]})
     sandbox = request.get('sandbox')
+    reservation = json.loads(os.environ.pop('HARBORRL_SANDBOX_RESERVATION', 'null'))
+    admission = {} if reservation is None else {'admission_id': reservation['id']}
     if sandbox is not None:
         publish(root / 'sandbox-lifecycle.json', {
-            'state': 'pending', 'sandbox_id': None, 'runtime_digest': digest(sandbox)})
+            'state': 'pending', 'sandbox_id': None, 'runtime_digest': digest(sandbox), **admission})
     agent_gateway = request['gateway_url']
     if sandbox is not None:
         from harborrl.rollout.harbor_job.sandbox_config import environment_class
@@ -114,12 +117,15 @@ async def _execute(request, emit, read_command):
         if sandbox['installation'] and sandbox['installation']['version'] != request['profile']['cli_version']:
             raise ValueError('offline harness version mismatch')
         publish(root / 'runtime.json', {'config': sandbox, 'digest': digest(sandbox)})
+        binding = task_binding(sandbox, request['task_path'])
+        if reservation is not None and binding['image'] != reservation['image']:
+            raise ValueError('task binding changed after sandbox admission')
         environment = {'type': 'opensandbox', 'delete': True,
                        'import_path': sandbox['adapter'],
-                       'kwargs': {'sandbox_config': sandbox, 'binding': task_binding(sandbox, request['task_path']),
+                       'kwargs': {'sandbox_config': sandbox, 'binding': binding, **admission,
                                   'evidence_dir': str(root),
                                   'gateway_url': request['gateway_url'],
-                                  'startup_dir': str(root.parents[2] / '.sandbox-startup')}}
+                                  'startup_dir': None if admission else str(root.parents[2] / '.sandbox-startup')}}
     observing = writer() is not None
     verifier = {"disable": False, "override_timeout_sec": request["profile"]["verifier_timeout_sec"]}
     if observing:

@@ -114,12 +114,16 @@ class RolloutExecutor:
                     'HARBORRL_HUB_ATTEMPT_MIRROR must be an absolute shared directory '
                     'visible at the same path to workers and trainer')
 
+            from harborrl.rollout.harbor_job.shared_sandbox import worker_sandbox
+            sandbox, admission = worker_sandbox(group_request.get('sandbox'))
             task_id = group_request.get('task_id') or 'rollout_' + __import__('secrets').token_hex(8)
             run_id = group_request.get('run_id', 'adhoc')
             group_id = group_request.get('group_id', task_id)
             slot_id = str(group_request.get('slot_id', '0'))
 
             attempt_id = f'{task_id}-{slot_id}'
+            if admission is not None and Path(attempt_id).name != attempt_id:
+                raise ValueError('invalid shared sandbox attempt name')
             # run_attempt creates the attempt root itself (exist_ok=False) and
             # must stay its only owner; pre-creating it here made every retry
             # fail with FileExistsError.
@@ -218,7 +222,6 @@ class RolloutExecutor:
                     or sampling_digest_for(max_output_tokens, group_request.get('stop')),
                 )
 
-                sandbox = group_request.get('sandbox') or None
                 reward_profile = RewardProfile(
                     **group_request['reward_profile']) if group_request.get('reward_profile') else default_reward
 
@@ -233,6 +236,7 @@ class RolloutExecutor:
                 reward_profile=reward_profile,
                 max_output_tokens=max_output_tokens,
                 sandbox=sandbox,
+                **({'admission': admission} if admission is not None else {}),
             ))
             ir_path = attempt_root / 'trajectory.v2.json'
             ir_sha = digest(ir)

@@ -28,7 +28,16 @@ def _check_options(value):
 
 def load_sandbox(path):
     path = Path(path)
-    cfg = yaml.safe_load(path.read_text())
+    return validate_sandbox(yaml.safe_load(path.read_text()), base=path.parent)
+
+
+def validate_sandbox(cfg, *, base=None):
+    """Worker JSON must already have absolute deployment paths."""
+    def deployment_path(value):
+        if base is None and not Path(value).is_absolute():
+            raise ValueError('absolute sandbox deployment paths required')
+        return str(((base or Path()) / value).resolve())
+
     required = {'domain', 'credential_file', 'bindings'}
     defaults = {'protocol': 'https', 'use_server_proxy': True,
                 'request_timeout_s': 60, 'create_timeout_s': 600, 'lifecycle_minutes': 120,
@@ -55,7 +64,7 @@ def load_sandbox(path):
         raise ValueError('sandbox adapter must be module:Class')
     if not isinstance(cfg['credential_file'], str) or not cfg['credential_file']:
         raise ValueError('sandbox credential_file required')
-    cfg['credential_file'] = str((path.parent / cfg['credential_file']).resolve())
+    cfg['credential_file'] = deployment_path(cfg['credential_file'])
     bindings = cfg['bindings']
     if not isinstance(bindings, list) or not bindings:
         raise ValueError('sandbox image bindings required')
@@ -96,7 +105,7 @@ def load_sandbox(path):
             or not isinstance(install['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', install['sha256'])
             or not isinstance(install['binary'], str) or not install['binary']):
         raise ValueError('invalid pinned offline binary installation')
-    install['binary'] = str((path.parent / install['binary']).resolve())
+    install['binary'] = deployment_path(install['binary'])
     return cfg
 
 

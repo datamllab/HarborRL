@@ -11,6 +11,7 @@ import secrets
 import shlex
 import threading
 import weakref
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -172,10 +173,26 @@ async def settle_reconciliation(*args, propagate_cancel=True):
 @profiled("rollout.attempt")
 async def run_attempt(identity, *, task_path, profile, gateway_url, runner_python,
                       root, registry, reward_profile, timeout=1800, cleanup_timeout=120,
-                      max_output_tokens=8192, runner_host=None, sandbox=None):
+                      max_output_tokens=8192, runner_host=None, sandbox=None, admission=None):
     """One real trial. CPU-only tests use a separate fake worker, never this path."""
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
+    lease = nullcontext()
+    if admission is not None:
+        if runner_host is not None or digest(sandbox) != admission.runtime_digest:
+            raise ValueError('shared sandbox requires local runner and locked deployment')
+        lease = admission.lease(task_path, root, identity.attempt_id)
+    async with lease as reservation:
+        return await _run_attempt(identity, task_path=task_path, profile=profile, gateway_url=gateway_url,
+                                  runner_python=runner_python, root=root, registry=registry,
+                                  reward_profile=reward_profile, timeout=timeout, cleanup_timeout=cleanup_timeout,
+                                  max_output_tokens=max_output_tokens, runner_host=runner_host, sandbox=sandbox,
+                                  reservation=reservation)
+
+
+async def _run_attempt(identity, *, task_path, profile, gateway_url, runner_python, root, registry,
+                       reward_profile, timeout, cleanup_timeout, max_output_tokens, runner_host,
+                       sandbox, reservation):
     credential = secrets.token_urlsafe(32)
     project = str(Path(__file__).resolve().parents[3])
     env = CLAUDE_CODE_HARNESS.adapter.runner_environment(os.environ)
@@ -183,8 +200,10 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
     stderr = (root / "runner.stderr").open("wb")
     try:
         command = runner_command(runner_python, project, runner_host)
+        runner_env = env if reservation is None else {
+            **env, 'HARBORRL_SANDBOX_RESERVATION': json.dumps(reservation)}
         process = await asyncio.create_subprocess_exec(*command,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr, env=env)
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr, env=runner_env)
     except BaseException as exc:
         stderr.close()
         # A cancelled group kills sibling attempts while their runner process
@@ -208,7 +227,6 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
         if profile_context['root'] and profile_context['settings']['mode'] != 'off':
             req['profiling'] = {'root': str(profile_context['root']), 'settings': profile_context['settings']}
         if sandbox is not None:
-            from harborrl.trajectories.native import digest
             req.update(sandbox=sandbox, runtime_digest=digest(sandbox))
             timeout = (max(sandbox['create_timeout_s'], profile.get('environment_timeout_sec', 0))
                        + sandbox['cleanup_timeout_s'] * 2

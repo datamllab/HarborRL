@@ -72,6 +72,16 @@ def test_math_config_uses_shared_launcher_without_harbor():
         load_config(ROOT / 'examples/math/train.yaml', ['sampling.max_attempts=2'])
 
 
+def test_math_config_rejects_native_dynamic_sampling():
+    path = ROOT / 'examples/math/train.yaml'
+    assert load_config(path)['sampling']['dynamic_sampling_max_extra_groups'] == 0
+    with pytest.raises(ValueError, match='native Hub GRPO'):
+        load_config(path, ['sampling.dynamic_sampling_max_extra_groups=1'])
+    for value in ('-1', '1.5', 'true'):
+        with pytest.raises(ValueError, match='nonnegative integer'):
+            load_config(path, [f'sampling.dynamic_sampling_max_extra_groups={value}'])
+
+
 def test_math_checkpoint_export_and_resume(tmp_path):
     from harborrl.platform.evidence import run_environment
     config = load_config(ROOT / 'examples/math/train.yaml', [f'training.resume={tmp_path.as_posix()}'])

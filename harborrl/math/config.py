@@ -9,7 +9,7 @@ import yaml
 from harborrl.backends.slime_v032.config import CONFIG_ENV
 from harborrl.backends.slime_v032.versions import BACKEND_CONTRACT
 from harborrl.config import ROOT
-from harborrl.config.native import FIELDS
+from harborrl.config.native import FIELDS, OPTIONAL
 from harborrl.consistency.config import validate as validate_consistency
 from harborrl.math.data import load_tasks
 from harborrl.trajectories.native import finite
@@ -29,6 +29,9 @@ def load_config(config, path, overrides=None, task_ids=None, *, check_files=True
     config['profiling'] = validate_profiling(config.get('profiling'))
     if not isinstance(config.get('training'), dict):
         raise TypeError('training must be a mapping')
+    if not isinstance(config.get('sampling'), dict):
+        raise TypeError('sampling must be a mapping')
+    config['sampling'].setdefault('dynamic_sampling_max_extra_groups', 0)
     config['training'].setdefault('backend_contract', BACKEND_CONTRACT)
     config['training'].setdefault('resume', None)
     config['training'].setdefault('export_hf', False)
@@ -60,6 +63,11 @@ def load_config(config, path, overrides=None, task_ids=None, *, check_files=True
         if not sep or field not in fields.get(section, ()):
             raise ValueError(f'unknown text_math override: {key}')
         config[section][field] = yaml.safe_load(value)
+    extra = config['sampling']['dynamic_sampling_max_extra_groups']
+    if type(extra) is not int or extra < 0:
+        raise ValueError('sampling.dynamic_sampling_max_extra_groups must be a nonnegative integer')
+    if extra:
+        raise ValueError('dynamic sampling requires native Hub GRPO rollouts')
     config['consistency'] = validate_consistency(config['consistency'])
     config['profiling'] = validate_profiling(config['profiling'])
     algorithm = config['algorithm']['name']
@@ -98,7 +106,7 @@ def load_config(config, path, overrides=None, task_ids=None, *, check_files=True
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f'{section}.{field} must be a path')
         config[section][field] = str((Path(path).parent / Path(value).expanduser()).resolve())
-    for section, keys in [('sampling', FIELDS['sampling']),
+    for section, keys in [('sampling', FIELDS['sampling'] - OPTIONAL['sampling']),
                           ('deployment', FIELDS['deployment'] - {'layout'}),
                           ('training', {'num_rollout', 'save_interval', 'max_tokens_per_gpu', 'max_ckpt_keep'})]:
         for key in keys:

@@ -55,6 +55,7 @@ TRAINING_FIELDS = {
     "sampling.group_size": ("integer", "Samples per prompt, at least two for GRPO"),
     "sampling.groups_per_batch": ("integer", "Positive number of complete groups per batch"),
     "sampling.max_attempts": ("integer", "Bounded invalid-attempt retries; not low-reward retries"),
+    "sampling.dynamic_sampling_max_extra_groups": ("integer", "Bounded extra complete groups for zero-variance GRPO rewards; zero disables"),
     "sampling.max_tokens": ("integer", "Positive response limit below max_context"),
     "sampling.max_context": ("integer", "Total context token limit"),
     "deployment.layout": ("string", "split or colocate; controls actor/serving GPU allocation"),

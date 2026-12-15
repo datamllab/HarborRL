@@ -74,6 +74,8 @@ Set `manager.mode: hub`, `hub_port`, a reachable `hub_url`, a GPU pool and `roll
 
 Set `HARBORRL_HUB_URL` and `HARBORRL_HUB_TOKEN_FILE` on the trainer. Ray can load these from `HARBORRL_HUB_ENV_FILE`. Every worker needs `HARBORRL_HUB_ATTEMPT_MIRROR` at the same absolute shared path visible to the trainer. Map differing task roots with `HARBORRL_HUB_TASK_PATH_MAP` (`shared_path=worker_path`, comma-separated). Test gateway reachability from inside the environment.
 
+To overlap the first Transformers import with trainer model startup, start each persistent `python -m harborrl.deployment.hub_client --node-type rollout` process early and add `--prewarm-transformers` to its usual arguments (including `--profile`). This is off by default. Each process imports `AutoTokenizer` once before polling, without claiming a task or loading a model. The `prewarm_transformers` log records PID, status and elapsed seconds. If the import fails, polling continues. Live requests still import, load and verify their own tokenizer.
+
 ## Service shutdown and recovery
 
 The GPU target runs one Slime job. RolloutService passes paths and digests over HTTP and stores trajectories on shared storage. After a submission times out, poll the original group. On restart, completed groups return the durable result. An unknown group blocks admission. Verify resource cleanup, preserve evidence and use a fresh run. Shutdown must await Runner cleanup as well as generation drain. See [runtime recovery](sandbox-rollout.md#runtime-recovery).

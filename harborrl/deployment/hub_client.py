@@ -268,18 +268,36 @@ class GpuPuller(BasePuller):
                 self.current_task = None
 
 
+def _prewarm_transformers():
+    """Resolve the same lazy export as the live executor, without loading a checkpoint."""
+    started = time.monotonic()
+    try:
+        from transformers import AutoTokenizer  # noqa: F401
+    except Exception as exc:
+        # Live requests still import normally and report their own errors.
+        status = f'failed error={type(exc).__name__}'
+    else:
+        status = 'ok'
+    elapsed = time.monotonic() - started
+    print(f'[ROLLOUT] prewarm_transformers pid={os.getpid()} status={status} '
+          f'duration_sec={elapsed:.6f}', flush=True)
+
+
 class RolloutPuller(BasePuller):
-    """Rollout worker node puller for executing Harbor trials.
+    """Run each task's RolloutExecutor in this puller process."""
 
-    The hub server carries no gateway and no RolloutRuntime, so execution
-    happens here: the worker spawns the existing runner module and speaks its
-    stdin/stdout JSON protocol, using the gateway this node was pointed at.
-    """
-
-    def __init__(self, config: PullerConfig):
+    def __init__(self, config: PullerConfig, *, prewarm_transformers=False):
         super().__init__(config)
         if config.node_type != 'rollout':
             raise ValueError("RolloutPuller requires node_type='rollout'")
+        self.prewarm_transformers = prewarm_transformers
+
+    def _main_loop(self):
+        # Warm once before taking any lease. The base loop checks running
+        # before its first pull, including after a signal during the import.
+        if self.running and self.prewarm_transformers:
+            _prewarm_transformers()
+        super()._main_loop()
 
     def _pull_task(self):
         """GET /pull/rollout_task with the X-Worker-ID header."""
@@ -393,8 +411,12 @@ def main():
                         help='Default Harbor task path used when the task omits one')
     parser.add_argument('--gateway-host',
                         help='Address the sandbox uses to reach this worker gateway')
+    parser.add_argument('--prewarm-transformers', action='store_true',
+                        help='Import AutoTokenizer before the first rollout pull')
 
     args = parser.parse_args()
+    if args.prewarm_transformers and (args.node_type != 'rollout' or not args.profile):
+        parser.error('--prewarm-transformers requires --node-type rollout and --profile')
 
     token_path = Path(args.token_file)
     if not token_path.is_file():
@@ -424,7 +446,7 @@ def main():
     if args.node_type == 'gpu':
         puller = GpuPuller(config)
     else:
-        puller = RolloutPuller(config)
+        puller = RolloutPuller(config, prewarm_transformers=args.prewarm_transformers)
 
     def signal_handler(signum, frame):
         print(f"\nReceived signal {signum}, shutting down...")

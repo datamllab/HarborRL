@@ -76,6 +76,8 @@ harborrl doctor --config "$CONFIG" --deployment "$DEPLOYMENT"
 
 在训练端设置 `HARBORRL_HUB_URL` 和 `HARBORRL_HUB_TOKEN_FILE`。Ray 可通过 `HARBORRL_HUB_ENV_FILE` 读取这些设置。每个执行器都须设置 `HARBORRL_HUB_ATTEMPT_MIRROR`，指向训练端可见的同一绝对共享路径。若任务根目录不同，用 `HARBORRL_HUB_TASK_PATH_MAP` 指定映射（多个 `shared_path=worker_path` 用逗号分隔）。从执行环境内部验证网关可达性。
 
+若要让首次导入 Transformers 与训练端模型启动重叠，请提前启动每个常驻的 `python -m harborrl.deployment.hub_client --node-type rollout` 进程，在原有参数（含 `--profile`）上加 `--prewarm-transformers`。预热默认关闭。每个进程在轮询前导入一次 `AutoTokenizer`，期间不领取任务、不加载模型。`prewarm_transformers` 日志记录进程号、状态和耗时（秒）。导入失败后仍会轮询。每次实时请求仍按原流程导入、加载并校验各自的分词器。
+
 ## 服务关闭与恢复
 
 GPU 端运行一个 Slime 作业。RolloutService 通过 HTTP 传递路径和摘要，轨迹保存在共享存储中。提交超时后轮询原组。重启后，已完成组返回持久化结果。状态未知的组会阻止继续接纳任务。核实资源清理，保留记录，并用新运行继续。关闭服务时，既要排空生成请求，也要等待执行器完成清理。参见[运行恢复](sandbox-rollout.md#runtime-recovery)。

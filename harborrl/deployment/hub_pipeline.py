@@ -109,6 +109,41 @@ def _report(puller, task_id, result, error):
     raise HubClientError('rollout report not acknowledged')
 
 
+def _group_exited(pgid):
+    """A signal-zero probe can still find orphans waiting for init to reap them."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    if sys.platform != 'linux':
+        return False
+
+    # Only inspect the residual group after SIGKILL. Linux drops file references
+    # before publishing zombie state. An empty or unreadable scan proves nothing.
+    seen = False
+    try:
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if os.getpgid(int(entry.name)) != pgid:
+                    continue
+                # comm may contain spaces, parentheses and non-UTF-8 bytes.
+                fields = (entry / 'stat').read_bytes().rsplit(b')', 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            # Fields 3, 5, 6 and 20: state, process group, session and thread count.
+            if (fields[0] not in (b'Z', b'X') or int(fields[2]) != pgid
+                    or int(fields[3]) != pgid or int(fields[17]) != 1):
+                return False
+            seen = True
+    except (OSError, IndexError, ValueError):
+        return False
+    return seen
+
+
 class _Slot:
     def __init__(self, ctx, config, permits, prewarm):
         self.puller = RolloutPuller(config)
@@ -136,13 +171,24 @@ class _Slot:
     def kill_tree(self):
         if self.job is not None:
             self.job.close()
-        else:
-            # Also reap runners whose group leader has already exited.
+            return
+        pgid = self.process.pid
+        if not self.process.is_alive():
+            # After join, a process occupying the leader PID belongs to a new
+            # owner. An orphaned group can persist without that PID existing.
             try:
-                os.killpg(self.process.pid, signal.SIGKILL)
+                os.getpgid(pgid)
             except ProcessLookupError:
-                if self.process.is_alive():  # startup before setsid()
-                    self.process.kill()
+                pass
+            else:
+                return
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            if self.process.is_alive():  # startup before setsid()
+                self.process.kill()
+        else:
+            return pgid
 
 
 class RolloutPipeline:
@@ -252,8 +298,26 @@ class RolloutPipeline:
             deadline = time.monotonic() + CLEANUP_SECONDS
             for slot in self.workers:
                 slot.process.join(max(0, deadline - time.monotonic()))
+        pending = {}
         for slot in self.workers:
-            slot.kill_tree()
+            pgid = slot.kill_tree()
+            if pgid is not None:
+                pending[pgid] = slot
+        # join() only covers direct children. Signal all groups first, then
+        # share a single deadline without sending further destructive signals.
+        deadline = time.monotonic() + CLEANUP_SECONDS
+        delay = .001
+        while pending:
+            pending = {pgid: slot for pgid, slot in pending.items() if not _group_exited(pgid)}
+            if not pending:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                for pgid, slot in pending.items():
+                    self._fail(slot, f'process group {pgid} exit unconfirmed at cleanup deadline')
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(.1, delay * 2)
         # A GET already on the wire may still assign a lease. Let its owner
         # report cancellation, including the bounded acknowledgement recovery.
         deadline = time.monotonic() + TASK_PULL_TIMEOUT + 3 * STATUS_REPORT_TIMEOUT + 1

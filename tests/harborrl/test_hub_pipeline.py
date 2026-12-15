@@ -296,6 +296,56 @@ def test_orphaned_runner_releases_lock(launch):
         fcntl.flock(runner, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+@pytest.mark.parametrize('stuck', [False, True])
+def test_drain_confirms_orphan_exit_after_leader_join(monkeypatch, tmp_path, capsys, stuck):
+    # Simulate a reaped leader (41), its runner (42), and an unrelated process
+    # that has already reused the other slot's PID (51). Never signal real PIDs.
+    signals, closed = [], []
+    clock = SimpleNamespace(now=0.0)
+    runner = tmp_path / '42'
+    runner.mkdir()
+    (tmp_path / '51').mkdir()
+
+    def state(status):
+        (runner / 'stat').write_bytes(b'42 (runner ) x) ' + status + b' 1 41 41 ' + b'0 ' * 13 + b'1')
+
+    def advance(seconds):
+        clock.now += seconds
+        if not stuck:
+            state(b'Z')  # init has not reaped it, so signal zero still succeeds
+
+    def group(pid):
+        if pid == 41:
+            raise ProcessLookupError
+        return 41 if pid == 42 else 51
+
+    state(b'S')
+    monkeypatch.setattr(pipeline, 'os', SimpleNamespace(name='posix', getpgid=group,
+                        killpg=lambda pid, sig: signals.append((pid, sig))))
+    monkeypatch.setattr(pipeline, 'signal', SimpleNamespace(SIGKILL=9))
+    monkeypatch.setattr(pipeline, 'sys', SimpleNamespace(platform='linux', stderr=sys.stderr))
+    monkeypatch.setattr(pipeline, 'Path', lambda _: tmp_path)
+    monkeypatch.setattr(pipeline, 'time', SimpleNamespace(monotonic=lambda: clock.now, sleep=advance))
+    supervisor = pipeline.RolloutPipeline(None, slots=2, max_inference=1, prewarm=False)
+    for pid in (41, 51):
+        slot = pipeline._Slot.__new__(pipeline._Slot)
+        slot.process = SimpleNamespace(pid=pid, name=str(pid), join=lambda timeout: None,
+                                       is_alive=lambda: False, close=partial(closed.append, pid))
+        slot.job = slot.thread = None
+        slot.channel = SimpleNamespace(close=lambda: None)
+        supervisor.workers.append(slot)
+    supervisor._drain()
+    assert closed == [41, 51]
+    assert [(pid, sig) for pid, sig in signals if sig] == [(41, 9)]
+    assert signals.count((41, 0)) >= 2
+    assert supervisor.failed is stuck
+    if stuck:
+        assert clock.now == pytest.approx(pipeline.CLEANUP_SECONDS)
+        assert 'process group 41 exit unconfirmed' in capsys.readouterr().err
+    else:
+        assert 0 < clock.now < pipeline.CLEANUP_SECONDS
+
+
 def test_legacy_cli_is_in_process(cli, monkeypatch):
     def start(puller):
         assert puller.config.node_id == 'worker' and puller.inference_permits is None

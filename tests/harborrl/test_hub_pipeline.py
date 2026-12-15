@@ -20,6 +20,15 @@ from harborrl.deployment.hub_server import HubManager, make_hub_server
 from harborrl.gateway.messages import ProtocolError, convert
 
 
+def _gateway_turn(gateway_url, credential):
+    payload = {'model': 'policy', 'max_tokens': 64,
+               'messages': [{'role': 'user', 'content': 'test'}]}
+    req = Request(gateway_url + '/v1/messages', data=json.dumps(payload).encode(),
+                  headers={'X-Api-Key': credential, 'Content-Type': 'application/json'})
+    with build_opener(ProxyHandler({})).open(req, timeout=25) as response:
+        assert json.load(response)['role'] == 'assistant'
+
+
 def _instrumented_worker(sync, config, *args):
     """Install only CPU doubles in the spawned interpreter, before prewarm."""
     from harborrl.deployment.hub_synthetic_backend import SyntheticServingBackend
@@ -53,7 +62,8 @@ def _instrumented_worker(sync, config, *args):
 
     async def attempt(identity, *, registry, root, gateway_url, runner_python, task_path, **kwargs):
         assert task_path == 'example-task' and runner_python == 'example-python'
-        assert os.environ['HARBORRL_SANDBOX_ADMISSION_DIR'] == sync.shared
+        assert 'HARBORRL_SANDBOX_ADMISSION_DIR' not in os.environ
+        assert kwargs['sandbox'] is None and 'admission' not in kwargs
         assert identity.policy_version == 'locked' and identity.batch_id == 'batch-a'
         slot = int(identity.slot_id)
         if sync.mode == 'tree':
@@ -86,12 +96,7 @@ def _instrumented_worker(sync, config, *args):
                 return state
 
             registry.begin = enter
-        payload = {'model': 'policy', 'max_tokens': 64,
-                   'messages': [{'role': 'user', 'content': 'test'}]}
-        req = Request(gateway_url + '/v1/messages', data=json.dumps(payload).encode(),
-                      headers={'X-Api-Key': credential, 'Content-Type': 'application/json'})
-        with build_opener(ProxyHandler({})).open(req, timeout=25) as response:
-            assert json.load(response)['role'] == 'assistant'
+        _gateway_turn(gateway_url, credential)
         if sync.mode == 'overlap':
             if slot == sync.slots:
                 # Only slot 1 can finish and refill. All other attempts hold
@@ -133,15 +138,30 @@ def cli(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture
-def launch(cli, monkeypatch):
+def loopback_hub(cli):
     hub = HubManager(hub_config={}, run_root=cli.root / 'hub')
     server = make_hub_server(hub, host='127.0.0.1')
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     cli.argv[2] += f':{server.server_port}'
+    try:
+        yield hub
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+        hub.close()
+
+
+@pytest.fixture
+def launch(cli, loopback_hub, monkeypatch):
+    hub = loopback_hub
     shared = cli.root / 'shared'
     shared.mkdir()
-    monkeypatch.setenv('HARBORRL_SANDBOX_ADMISSION_DIR', str(shared))
+    # This fixture exercises transport only. A configured directory opts the
+    # worker into shared admission even for requests without a sandbox.
+    monkeypatch.delenv('HARBORRL_SANDBOX_ADMISSION_DIR', raising=False)
+    monkeypatch.delenv('HARBORRL_NATIVE_SANDBOX', raising=False)
     ctx = mp.get_context('spawn')
 
     def run(mode, slots=2, cap=1):
@@ -157,9 +177,11 @@ def launch(cli, monkeypatch):
         for index in range(count):
             request = dict(slot_id=str(index), rollout_id='r', group_id='g', policy_version='locked',
                            batch_id='batch-a', task_digest='test-digest', synthetic=True,
-                           max_output_tokens=64, sandbox={'test': True},
+                           max_output_tokens=64,
                            rollout_slots=8, max_inflight_inference=99, inference_permits=99,
                            sandbox_admission_dir=str(shared), inference_dir=str(cli.root / 'untrusted'))
+            if mode == 'admission':
+                request['sandbox'] = {'test': True}
             task_id = hub.submit_rollout_task('run', request)['task_id']
             task = hub.rollout_tasks[task_id]
             task.created_at = index
@@ -217,13 +239,7 @@ def launch(cli, monkeypatch):
         assert not (cli.root / 'untrusted').exists()
         return sync, tasks
 
-    try:
-        yield run
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(2)
-        hub.close()
+    return run
 
 
 @pytest.mark.parametrize('slots,cap', [(2, 1), (4, 2), (8, 2)])
@@ -263,9 +279,10 @@ def test_stop_refill_and_settle_leases(launch, mode):
     assert 'do not forward' not in str(tasks[0].error)
 
 
-@pytest.mark.parametrize('value', ['', 'relative'])
+@pytest.mark.parametrize('value', [None, '', 'relative'])
 def test_native_sandbox_needs_trusted_shared_directory(launch, monkeypatch, value):
-    monkeypatch.setenv('HARBORRL_SANDBOX_ADMISSION_DIR', value)
+    if value is not None:
+        monkeypatch.setenv('HARBORRL_SANDBOX_ADMISSION_DIR', value)
     _, tasks = launch('admission')
     assert tasks[0].status == 'failed' and 'HARBORRL_SANDBOX_ADMISSION_DIR' in tasks[0].error
 

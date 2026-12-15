@@ -78,6 +78,51 @@ harborrl doctor --config "$CONFIG" --deployment "$DEPLOYMENT"
 
 若要让首次导入 Transformers 与训练端模型启动重叠，请提前启动每个常驻的 `python -m harborrl.deployment.hub_client --node-type rollout` 进程，在原有参数（含 `--profile`）上加 `--prewarm-transformers`。预热默认关闭。每个进程在轮询前导入一次 `AutoTokenizer`，期间不领取任务、不加载模型。`prewarm_transformers` 日志记录进程号、状态和耗时（秒）。导入失败后仍会轮询。每次实时请求仍按原流程导入、加载并校验各自的分词器。
 
+### 同一策略版本内的尝试调度
+
+训练仍严格同步。先完成整批 rollout，再更新权重。`deployment.layout: split` 分开分配训练和推理 GPU。多槽执行器可以在同一权重版本内重叠执行推理、工具调用和验证。两者都不会开启跨版本并行训推。
+
+在训练端提供 `RUN_ID`、`RUN_DIR`、`HARBORRL_HUB_SERVING_ENDPOINT`（与训练端路由器指向同一服务池）和 `HARBORRL_HUB_HF_CKPT`（执行器可读）。将分词器和模板摘要分别填入 `HARBORRL_HUB_TOKENIZER_DIGEST` 和 `HARBORRL_HUB_TEMPLATE_DIGEST`。通过 `HARBORRL_HUB_MAX_OUTPUT_TOKENS` 和 `HARBORRL_HUB_MAX_CONTEXT` 设置网关上限，默认分别为 8192 和 32768。Hub 固定使用 temperature 和 top-p 为 1、top-k 为 -1，并沿用请求的停止序列。即使 Slime 响应长度不同，采样摘要仍采用网关的输出上限。
+
+使用多槽 Sandbox 执行器时，在训练 YAML 设置 `harbor.environment.runtime: sandbox` 和 `harbor.environment.config`。所有执行器使用同一份受信 Sandbox 配置。下面的命令在启动拉取进程前将配置解析为 JSON。部署路径使用绝对路径，包括受限凭据文件的路径。JSON 中不得写入凭据内容。
+
+```bash
+export HARBORRL_HUB_ATTEMPT_MIRROR="$SHARED_ATTEMPTS"
+export HARBORRL_SANDBOX_ADMISSION_DIR="$LOCAL_POOL"
+HARBORRL_NATIVE_SANDBOX=$(python -c 'import json, sys
+from harborrl.rollout.harbor_job.sandbox_config import load_sandbox
+print(json.dumps(load_sandbox(sys.argv[1])))' "$SANDBOX_CONFIG") || exit 1
+export HARBORRL_NATIVE_SANDBOX
+python -m harborrl.deployment.hub_client --node-type rollout \
+  --hub-url "$HUB_URL" --token-file "$HUB_TOKEN_FILE" --node-id "$WORKER_ID" \
+  --profile "$PROFILE_JSON" --runner-python "$RUNNER_PYTHON" \
+  --gateway-host "$WORKER_HOST" --working-dir "$LOCAL_WORK" --log-dir "$LOCAL_LOGS" \
+  --rollout-slots 4 --max-inflight-inference 2 --prewarm-transformers
+```
+
+每个启动器使用唯一的执行器 ID。`--gateway-host` 填写沙箱可访问的执行器主机地址，须允许访问动态绑定的网关端口。每个槽位有独立进程、工作目录和日志。父进程为每个就绪槽位拉取一次尝试，回报后立即补位，无须等待其他槽位。若回执丢失，重发前先核对 Hub 状态。
+
+| 配置项 | 范围与默认值 |
+| --- | --- |
+| `--rollout-slots` | `1`（默认，进程内执行）、`2`、`4` 或 `8`。两个并发参数均要求 `--node-type rollout` 和 `--profile`。 |
+| `--max-inflight-inference` | `1` 至 `32767`，限制**同一启动器**内并发生成调用数。多槽默认等于槽数，单槽默认不额外限流。计数请求和工具调用不占用许可。多个启动器的上限需合并规划。 |
+| `max_live_instances` | Sandbox 配置中的正整数，池内总上限默认 `2`。每个镜像还须设置正整数 `bindings[].max_live_instances`。两项上限同时生效。 |
+| `startup_concurrency` | 正整数，默认 `1`。匹配租约的就绪记录释放启动名额。存活名额一直保留到回收核验完成。 |
+
+**锁目录须位于本机。** 共享容量的所有拉取进程须在同一 Linux 主机上使用同一个规范绝对目录，归执行器账户所有，权限为 `0700`，支持本地 `flock` 且可访问 `/proc`。使用持久化本地存储，与共享 IR 镜像和各槽工作目录分开。该池无法跨主机协调。设置锁目录后，单槽执行器也会启用受信部署校验。多槽 Sandbox 请求必须配置该目录。请求携带的沙箱设置须与执行器 JSON 原文解析结果或规范化结果一致。任务字段无法选择目录或提高限额。普通 Docker 执行器不设置这两个 Sandbox 环境变量。
+
+收到中断或槽位故障后，父进程停止补位，等待在途任务结束，超出等待时限后终止剩余进程。检查槽位日志、Hub 任务状态及[回收证据](sandbox-rollout.md#runtime-recovery)。持有租约的进程死亡或分配状态未核实，可能阻塞整个池。重启时保留尝试目录、租约和已锁定的运行时摘要，在所属主机核实回收后再恢复。仅有删除回执不足以释放名额。不得更换目录绕过未清租约。变更部署前须停止所有拉取进程并确认回收完成。
+
+### Native Dynamic Sampling（原生动态采样）
+
+原生中心化 GRPO 使用 Hub 派发时，可在训练 YAML 现有的 `sampling` 节加入 `dynamic_sampling_max_extra_groups: 3`。启动器通过 `HARBORRL_NATIVE_DYNAMIC_SAMPLING_MAX_EXTRA_GROUPS` 传递该非负整数。省略或设为 `0` 时保留原批次，包括组内奖励相同的组。正预算仅支持默认奖励配置（键 `reward`、缩放 `1`、偏移 `0`、范围 `[0, 1]`）。RolloutService、嵌入式派发和文本数学路径保持关闭。使用 Hub 时取消设置 `HARBORRL_ROLLOUT_SERVICE_URL`。
+
+设 `B = groups_per_batch`、`S = group_size`、额外组预算为 `E`。训练端一次预取并消耗前 `min(B + E, floor(A / S))` 组候选，未派发的候选也计入消耗。`A` 是训练端 `HARBORRL_NATIVE_GENERATION_POLICY` JSON 中的 `max_attempts_per_rollout`，默认每代 `32` 次。Hub 每个样本槽位派发一次尝试。若 `A < B × S`，批次无法启动。提高 `sampling.max_attempts` 不会增加此预算。
+
+首轮派发 `B` 组。逐条校验轨迹后，按候选顺序保留导出训练奖励至少有两个不同值的完整组。后续每轮只派缺额。例如 `B=2`、`S=2`、`E=3`、`A=9` 时预取消耗四组。首轮有一组奖励相同且补采组达标时，实际只执行三组。证据无效、执行器报错或策略版本变化都会使本轮失败。预算耗尽即终止，不导出残批，也不回填已过滤组。
+
+写入代际日志的 Hub rollout 在派发前锁定服务池，入选前复核实时服务池与已发布版本。在 `RUN_DIR/rollout-generations/rollout-<id>/` 下检查 `inputs.json`、`generation-*/dynamic-sampling.json`（启用时）和 `selected.json`。只有完整入选的批次才能继续。恢复时保留失败记录，使用新运行。
+
 ## 服务关闭与恢复
 
 GPU 端运行一个 Slime 作业。RolloutService 通过 HTTP 传递路径和摘要，轨迹保存在共享存储中。提交超时后轮询原组。重启后，已完成组返回持久化结果。状态未知的组会阻止继续接纳任务。核实资源清理，保留记录，并用新运行继续。关闭服务时，既要排空生成请求，也要等待执行器完成清理。参见[运行恢复](sandbox-rollout.md#runtime-recovery)。

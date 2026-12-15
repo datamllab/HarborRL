@@ -176,6 +176,40 @@ def test_disabled_preserves_uniform_groups_and_old_runner(setup, monkeypatch, bu
     assert not any(k.startswith('dynamic_sampling') for k in output.metrics)
 
 
+@pytest.mark.parametrize('fault', [None, 'before', 'after', 'lock'])
+def test_zero_budget_hub_sandbox_locks_before_dispatch_and_selection(setup, monkeypatch, fault):
+    monkeypatch.delenv(BUDGET_ENV)
+    hub = Hub(setup, monkeypatch)
+    setup.args.rollout_max_response_len = 128
+    monkeypatch.setattr(rollout, 'runtime_config_from_args', lambda _: pytest.fail('embedded runtime'))
+    probes = []
+
+    def states(router):
+        probes.append(len(hub.requests))
+        if (fault == 'before' and len(probes) == 2) or (fault == 'after' and hub.requests):
+            hub.version = '10'
+        if fault == 'lock' and hub.requests:
+            (setup.root / 'policy-pool.json').write_text('{"weight_version":"10"}')
+        return hub.states(router)
+
+    monkeypatch.setattr(rollout_service_client, 'fetch_pool_states', states)
+    if fault:
+        with pytest.raises((RuntimeError, ValueError), match='version mismatch|lock changed'):
+            generate(setup)
+        assert (setup.journal / 'generation-0/failed.json').is_file()
+        assert not (setup.journal / 'selected.json').exists()
+    else:
+        output = generate(setup)
+        assert output.metrics['native_policy_version'] == '9'
+        assert not any(name.startswith('dynamic_sampling') for name in output.metrics)
+        selected = read_json(setup.journal / 'selected.json')
+        assert [g[0]['task_digest'] for g in selected['identities']] == ['digest-7', 'digest-3']
+    assert probes == ([0, 0] if fault == 'before' else [0, 0, 4])
+    assert setup.source.calls == [2]
+    assert len((setup.root / 'policy-pool-history.jsonl').read_text().splitlines()) == 1
+    assert read_json(setup.journal / 'inputs.json')['inputs']['sampling']['max_new_tokens'] == 64
+
+
 @pytest.mark.parametrize('uniform', [True, False])
 def test_exhaustion_never_selects_partial_or_uniform_batch(setup, monkeypatch, uniform):
     hub = Hub(setup, monkeypatch)

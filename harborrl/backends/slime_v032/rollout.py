@@ -270,9 +270,14 @@ class HubDispatchConfig(NamedTuple):
     sandbox: dict | None
     timeout: float
 
+    def sampling(self, args):
+        # The Hub gateway enforces its own output limit and fixed profile.
+        return dict(sampling_params(args), max_new_tokens=self.options['max_output_tokens'],
+                    temperature=1.0, top_p=1.0, top_k=-1)
+
 
 def hub_dispatch_config():
-    """Resolve worker settings once for all waves of a dynamic rollout."""
+    """Resolve worker settings once for a journaled Hub rollout."""
     from harborrl.backends.slime_v032.hub_rollout_client import HubRolloutError
 
     import json as _json
@@ -319,7 +324,8 @@ async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, con
     from harborrl.backends.slime_v032.rollout_service_client import service_group_request
 
     client = client_from_environment()
-    options, sandbox, timeout = config or hub_dispatch_config()
+    config = config or hub_dispatch_config()
+    options, sandbox, timeout = config
     deadline = time.monotonic() + timeout
     # Service mode has the manager announce/activate the serving pool and
     # publish the locked record; hub mode inlines it: read what the local
@@ -329,15 +335,7 @@ async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, con
         raise HubRolloutError("hub rollout requires RUN_DIR")
     policy_version = await hub_policy_version(args, expected_version)
 
-    if expected_version is not None:
-        from harborrl.trajectories.native import RewardProfile
-
-        # The current Hub executor seals identities with the default profile.
-        default_reward = RewardProfile().digest
-        if any(RewardProfile(**task_entry(group[0])['reward_profile']).digest != default_reward
-               for group in groups):
-            raise ValueError('dynamic Hub rollout only supports the native default reward profile')
-    params = sampling_params(args)
+    params = config.sampling(args) if expected_version is not None else sampling_params(args)
     submitted = []  # (group, slot_id, task_id, request)
     for group in groups:
         base = service_group_request(group, params, rollout_id, policy_version)
@@ -350,7 +348,7 @@ async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, con
 
     pending_ids = {task_id for _, _, task_id, _ in submitted}
     if expected_version is not None and len(pending_ids) != len(submitted):
-        raise HubRolloutError('duplicate task in dynamic Hub rollout')
+        raise HubRolloutError('duplicate task in Hub rollout')
     completed = {}
     while pending_ids:
         if time.monotonic() > deadline:
@@ -383,6 +381,7 @@ async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, con
             if expected_version is not None:
                 identity = ir['identity']
                 if (identity['run_id'] != client.run_id
+                        or identity['sampling_digest'] != digest(params)
                         or identity['trajectory_id'] != request_['trajectory_id']
                         or identity['attempt_id'] != f'{task_id}-{slot_id}'):
                     raise HubRolloutError('Hub result does not belong to the dispatched attempt')
@@ -563,20 +562,24 @@ def generate_rollout(
     if budget:
         async def dynamic_rollout():
             dispatch = runner
-            sampling = sampling_params(args)
             if dispatch is None:
                 if os.environ.get('HARBORRL_ROLLOUT_SERVICE_URL') or not hub_rollout_enabled():
                     raise ValueError('native dynamic sampling requires Hub dispatch')
                 config = hub_dispatch_config()
-                # The Hub gateway uses its own output budget and fixed sampling
-                # profile. Freeze what it actually serves, leaving both limits intact.
-                sampling = dict(sampling, max_new_tokens=config.options['max_output_tokens'],
-                                temperature=1.0, top_p=1.0, top_k=-1)
+                sampling = config.sampling(args)
                 version = await hub_policy_version(args)
 
                 async def dispatch(args_, wave, locked):
+                    from harborrl.trajectories.native import RewardProfile
+
+                    # Only dynamic selection requires the default Hub reward lock.
+                    default_reward = RewardProfile().digest
+                    if any(RewardProfile(**task_entry(group[0])['reward_profile']).digest != default_reward
+                           for group in wave):
+                        raise ValueError('dynamic Hub rollout only supports the native default reward profile')
                     return await run_hub_groups(args_, wave, rollout_id, expected_version=locked, config=config)
             else:
+                sampling = sampling_params(args)
                 version = lock_policy_version(args)
 
             async def confirm(locked):
@@ -599,7 +602,11 @@ def generate_rollout(
     if runner is None:
         async def runner(args_, groups_, policy_version):
             return await run_native_groups(args_, groups_, policy_version, rollout_id)
-        if os.environ.get('HARBORRL_NATIVE_SANDBOX', 'null') != 'null':
+        service = os.environ.get('HARBORRL_ROLLOUT_SERVICE_URL')
+        hub = hub_dispatch_config() if not service and hub_rollout_enabled() else None
+        sandbox_enabled = (hub.sandbox is not None if hub else
+                           os.environ.get('HARBORRL_NATIVE_SANDBOX', 'null') != 'null')
+        if sandbox_enabled:
             native_runner = runner
 
             async def runner(args_, groups_, policy_version):
@@ -610,8 +617,10 @@ def generate_rollout(
                     GenerationPolicy,
                 )
 
-                if os.environ.get('HARBORRL_ROLLOUT_SERVICE_URL'):
+                if service:
                     _, version = await prepare_service_policy(args_)
+                elif hub:
+                    version = await hub_policy_version(args_)
                 else:
                     config = runtime_config_from_args(args_)
                     runtime_ = await runtime(config, tokenizer_loader=slime_tokenizer_loader(args_))
@@ -619,7 +628,8 @@ def generate_rollout(
                 policy = GenerationPolicy(**json.loads(
                     os.environ.get('HARBORRL_NATIVE_GENERATION_POLICY', '{}')))
                 journal = GenerationJournal(os.environ['RUN_DIR'], policy)
-                inputs = {'sampling': sampling_params(args_), 'groups': [
+                sampling = hub.sampling(args_) if hub else sampling_params(args_)
+                inputs = {'sampling': sampling, 'groups': [
                     {'group_index': group_index_of(group), 'tasks': [task_entry(sample) for sample in group],
                      'slots': [str(index) for index in range(len(group))]} for group in groups_]}
 
@@ -631,11 +641,15 @@ def generate_rollout(
                             sample.response = None
 
                 async def run(generation):
+                    if hub:
+                        return await run_hub_groups(args_, groups_, rollout_id, expected_version=version, config=hub)
                     return await native_runner(args_, groups_, version)
 
-                def validate(irs):
+                async def validate(irs):
                     export_training_batch(irs, group_size=expected_size,
                                           rollout_id_base=rollout_id * batch_size)
+                    if hub:
+                        await hub_policy_version(args_, version)
 
                 return await journal.execute(rollout_id, inputs, version, run,
                                              discard=discard, validate=validate)

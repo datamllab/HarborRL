@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextvars
+import inspect
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -107,7 +108,9 @@ class GenerationJournal:
                     raise ValueError('frozen rollout inputs changed during recovery')
                 ids = self.validate_result(result, inputs, rollout_id, generation, policy_version)
                 if validate is not None:
-                    validate(result)
+                    validation = validate(result)
+                    if inspect.isawaitable(validation):
+                        await validation
             except RetryableRolloutFailure as exc:
                 publish(directory / 'failed.json', {'error_type': type(exc).__name__,
                                                     'input_sha256': fingerprint})

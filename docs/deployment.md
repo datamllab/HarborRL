@@ -76,6 +76,51 @@ Set `HARBORRL_HUB_URL` and `HARBORRL_HUB_TOKEN_FILE` on the trainer. Ray can loa
 
 To overlap the first Transformers import with trainer model startup, start each persistent `python -m harborrl.deployment.hub_client --node-type rollout` process early and add `--prewarm-transformers` to its usual arguments (including `--profile`). This is off by default. Each process imports `AutoTokenizer` once before polling, without claiming a task or loading a model. The `prewarm_transformers` log records PID, status and elapsed seconds. If the import fails, polling continues. Live requests still import, load and verify their own tokenizer.
 
+### Schedule attempts under one policy
+
+Training remains strictly synchronous. A complete rollout batch precedes the update. `deployment.layout: split` separates GPU allocations. Multiple worker slots overlap inference, tools and verification under one weight version. Neither setting enables training concurrently with generation for another version.
+
+On the trainer, supply `RUN_ID`, `RUN_DIR`, `HARBORRL_HUB_SERVING_ENDPOINT` (the same pool as the trainer's router) and `HARBORRL_HUB_HF_CKPT` (readable by workers). Point `HARBORRL_HUB_TOKENIZER_DIGEST` and `HARBORRL_HUB_TEMPLATE_DIGEST` at the corresponding digest values. Set `HARBORRL_HUB_MAX_OUTPUT_TOKENS` and `HARBORRL_HUB_MAX_CONTEXT` to the intended gateway limits (defaults 8192 and 32768). Hub sampling uses temperature and top-p 1, top-k -1 and the request's stop list. The gateway output limit determines the sampling digest even if Slime's response limit differs.
+
+For a multi-slot Sandbox worker, set `harbor.environment.runtime: sandbox` and `harbor.environment.config` in the training YAML. Use the same trusted Sandbox configuration on every worker. The example below resolves it to JSON before launching the puller. Use absolute deployment paths, including the restricted credential file path. Keep credential contents outside the JSON.
+
+```bash
+export HARBORRL_HUB_ATTEMPT_MIRROR="$SHARED_ATTEMPTS"
+export HARBORRL_SANDBOX_ADMISSION_DIR="$LOCAL_POOL"
+HARBORRL_NATIVE_SANDBOX=$(python -c 'import json, sys
+from harborrl.rollout.harbor_job.sandbox_config import load_sandbox
+print(json.dumps(load_sandbox(sys.argv[1])))' "$SANDBOX_CONFIG") || exit 1
+export HARBORRL_NATIVE_SANDBOX
+python -m harborrl.deployment.hub_client --node-type rollout \
+  --hub-url "$HUB_URL" --token-file "$HUB_TOKEN_FILE" --node-id "$WORKER_ID" \
+  --profile "$PROFILE_JSON" --runner-python "$RUNNER_PYTHON" \
+  --gateway-host "$WORKER_HOST" --working-dir "$LOCAL_WORK" --log-dir "$LOCAL_LOGS" \
+  --rollout-slots 4 --max-inflight-inference 2 --prewarm-transformers
+```
+
+Use a unique worker ID per launcher. `--gateway-host` is the host reachable from the sandbox on the worker's dynamically bound ports. Each slot gets its own process, working directory and log. The parent pulls one attempt per ready slot and refills it after reporting the result, without waiting for sibling slots. A lost acknowledgement triggers a status check before any resend.
+
+| Control | Scope and defaults |
+| --- | --- |
+| `--rollout-slots` | `1` (default, in process), `2`, `4` or `8`. Both concurrency options require `--node-type rollout` and `--profile`. |
+| `--max-inflight-inference` | `1`–`32767` concurrent generation calls across **one launcher**. Multi-slot defaults to its slot count. A single slot has no additional limiter by default. Token counting and tools do not consume permits. Budget separate launchers together. |
+| `max_live_instances` | Positive integer in Sandbox configuration, default `2` across the pool. Each image also requires its own positive `bindings[].max_live_instances`. Both limits apply. |
+| `startup_concurrency` | Positive integer, default `1`. A matching ready record frees startup capacity. The live lease remains held through cleanup. |
+
+**Keep the lock directory local.** All pullers sharing capacity must use the same canonical absolute directory on one Linux host, owned by the worker account with mode `0700`, local `flock` and `/proc` available. Use persistent local storage separate from the shared IR mirror and per-slot work trees. This pool cannot coordinate multiple hosts. Setting the directory opts even single-slot workers into the trusted deployment. Multi-slot Sandbox requests require it. A supplied sandbox must match the worker JSON or its normalized form. Task fields cannot select the directory or raise limits. For ordinary Docker workers leave both Sandbox variables unset.
+
+On interruption or slot failure the supervisor stops refilling, drains outstanding work and terminates remaining processes after bounded waits. Inspect slot logs, Hub task status and [cleanup evidence](sandbox-rollout.md#runtime-recovery). A dead owner or an unverified allocation can block the whole pool. Preserve the attempt roots, leases and pinned runtime digest across restarts. Reconcile on the owning host before resuming. A delete acknowledgement alone cannot release capacity. Never rotate the directory to evade outstanding leases. Stop all pullers and verify cleanup before changing the deployment.
+
+### Native Dynamic Sampling
+
+For native centered GRPO with Hub dispatch, add `dynamic_sampling_max_extra_groups: 3` to the existing `sampling` section of the training YAML. The launcher forwards this nonnegative integer as `HARBORRL_NATIVE_DYNAMIC_SAMPLING_MAX_EXTRA_GROUPS`. Omission or `0` keeps the original batch, including uniform-reward groups. Positive budgets require the default reward profile (`reward`, scale `1`, offset `0`, range `[0, 1]`). Leave this option off for RolloutService, embedded dispatch and text math. Unset `HARBORRL_ROLLOUT_SERVICE_URL` for Hub dispatch.
+
+For `B = groups_per_batch`, `S = group_size` and extra budget `E`, the trainer fetches and consumes the entire prefix of `min(B + E, floor(A / S))` groups once, including unused candidates. `A` is `max_attempts_per_rollout` in the trainer's `HARBORRL_NATIVE_GENERATION_POLICY` JSON (default `32` per generation). Hub dispatch takes one attempt per slot. If `A < B × S`, the batch cannot start. `sampling.max_attempts` does not increase this budget.
+
+The first wave dispatches `B` groups. After validating every trajectory, keep complete groups with at least two distinct exported training rewards in candidate order. Dispatch only the remaining deficit in each subsequent wave. For example, with `B=2`, `S=2`, `E=3` and `A=9`, four groups are consumed. If one initial group is uniform and its replacement qualifies, only three groups run. Invalid evidence, worker errors or policy drift fail the rollout. Exhaustion terminates without exporting a partial batch or restoring filtered groups.
+
+Journaled Hub rollouts lock the serving pool before dispatch and recheck the live pool and published version before selection. Inspect `inputs.json`, `generation-*/dynamic-sampling.json` (when enabled) and `selected.json` under `RUN_DIR/rollout-generations/rollout-<id>/`. Only a complete selection may proceed. Preserve failed generations and use a fresh run for recovery.
+
 ## Service shutdown and recovery
 
 The GPU target runs one Slime job. RolloutService passes paths and digests over HTTP and stores trajectories on shared storage. After a submission times out, poll the original group. On restart, completed groups return the durable result. An unknown group blocks admission. Verify resource cleanup, preserve evidence and use a fresh run. Shutdown must await Runner cleanup as well as generation drain. See [runtime recovery](sandbox-rollout.md#runtime-recovery).

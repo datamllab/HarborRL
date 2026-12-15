@@ -286,7 +286,8 @@ def _prewarm_transformers():
 class RolloutPuller(BasePuller):
     """Run each task's RolloutExecutor in this puller process."""
 
-    def __init__(self, config: PullerConfig, *, prewarm_transformers=False):
+    def __init__(self, config: PullerConfig, *, prewarm_transformers=False, inference_permits=None):
+        self.inference_permits = inference_permits
         super().__init__(config)
         if config.node_type != 'rollout':
             raise ValueError("RolloutPuller requires node_type='rollout'")
@@ -314,8 +315,8 @@ class RolloutPuller(BasePuller):
             return response
         return None
 
-    def _report(self, task_id, *, success, result=None, error=None):
-        """POST /report/rollout_result."""
+    def _post_result(self, task_id, *, success, result=None, error=None):
+        """POST /report/rollout_result. Supervised slots require an acknowledgement."""
         payload_result = {'success': bool(success)}
         if success:
             payload_result['result'] = result
@@ -327,14 +328,17 @@ class RolloutPuller(BasePuller):
             'task_id': task_id,
             'result': payload_result,
         }
+        return _http_request(url, payload, token=self.config.token,
+                             timeout=STATUS_REPORT_TIMEOUT, method='POST')
+
+    def _report(self, task_id, **outcome):
         try:
-            _http_request(url, payload, token=self.config.token,
-                          timeout=STATUS_REPORT_TIMEOUT, method='POST')
+            self._post_result(task_id, **outcome)
         except HubClientError as exc:
             print(f"[ROLLOUT] Result report failed: {exc}", flush=True)
 
-    def _execute_task(self, task):
-        """Execute one rollout task by hosting a gateway and driving the runner."""
+    def _run_task(self, task):
+        """The same attempt path runs locally or inside a supervised slot."""
         from harborrl.deployment.hub_rollout_executor import RolloutExecutor
 
         task_id = task['task_id']
@@ -344,31 +348,36 @@ class RolloutPuller(BasePuller):
         group_request.setdefault('group_id', task.get('group_id'))
         print(f"[ROLLOUT] Starting rollout task: {task_id}", flush=True)
 
+        task_root = Path(self.config.working_dir or '/tmp') / f'task-{task_id}'
+        task_root.mkdir(parents=True, exist_ok=True)
+
+        profile_path = self.config.profile_path
+        if not profile_path:
+            raise TaskExecutionError('rollout puller requires --profile')
+        profile = json.loads(Path(profile_path).read_text())
+
+        task_path = group_request.get('task_path') or self.config.task_path
+        if not task_path:
+            raise TaskExecutionError('rollout task carries no task_path')
+
+        executor = RolloutExecutor(
+            run_root=task_root,
+            task_path=task_path,
+            profile=profile,
+            runner_python=self.config.runner_python or sys.executable,
+            source_dir=self.config.source_dir or os.getcwd(),
+            gateway_host=self.config.gateway_host,
+            inference_permits=self.inference_permits,
+            log=lambda m: print(m, flush=True))
+        return executor.execute(group_request)
+
+    def _execute_task(self, task):
+        task_id = task['task_id']
         with self.task_lock:
             self.current_task = task_id
 
         try:
-            task_root = Path(self.config.working_dir or '/tmp') / f'task-{task_id}'
-            task_root.mkdir(parents=True, exist_ok=True)
-
-            profile_path = self.config.profile_path
-            if not profile_path:
-                raise TaskExecutionError('rollout puller requires --profile')
-            profile = json.loads(Path(profile_path).read_text())
-
-            task_path = group_request.get('task_path') or self.config.task_path
-            if not task_path:
-                raise TaskExecutionError('rollout task carries no task_path')
-
-            executor = RolloutExecutor(
-                run_root=task_root,
-                task_path=task_path,
-                profile=profile,
-                runner_python=self.config.runner_python or sys.executable,
-                source_dir=self.config.source_dir or os.getcwd(),
-                gateway_host=self.config.gateway_host,
-                log=lambda m: print(m, flush=True))
-            result = executor.execute(group_request)
+            result = self._run_task(task)
 
             self._report(task_id, success=bool(result.get('success')),
                          result=result,
@@ -414,7 +423,16 @@ def main():
     parser.add_argument('--prewarm-transformers', action='store_true',
                         help='Import AutoTokenizer before the first rollout pull')
 
+    parser.add_argument('--rollout-slots', type=int, choices=(1, 2, 4, 8),
+                        help='Independent rollout processes per worker (default: 1)')
+    parser.add_argument('--max-inflight-inference', type=int,
+                        help='Generation calls across all slots (default: slot count for multi-slot)')
     args = parser.parse_args()
+    if args.rollout_slots is not None or args.max_inflight_inference is not None:
+        if args.node_type != 'rollout' or not args.profile:
+            parser.error('pipeline options require --node-type rollout and --profile')
+        if args.max_inflight_inference is not None and not 1 <= args.max_inflight_inference <= 32767:
+            parser.error('--max-inflight-inference must be in 1..32767')
     if args.prewarm_transformers and (args.node_type != 'rollout' or not args.profile):
         parser.error('--prewarm-transformers requires --node-type rollout and --profile')
 
@@ -445,12 +463,19 @@ def main():
 
     if args.node_type == 'gpu':
         puller = GpuPuller(config)
+    elif (args.rollout_slots or 1) > 1:
+        from harborrl.deployment.hub_pipeline import RolloutPipeline
+        puller = RolloutPipeline(config, slots=args.rollout_slots,
+                                 max_inference=args.max_inflight_inference or args.rollout_slots,
+                                 prewarm=args.prewarm_transformers)
     else:
         puller = RolloutPuller(config, prewarm_transformers=args.prewarm_transformers)
+        if args.max_inflight_inference:
+            puller.inference_permits = threading.BoundedSemaphore(args.max_inflight_inference)
 
     def signal_handler(signum, frame):
-        print(f"\nReceived signal {signum}, shutting down...")
         puller.running = False
+        print(f"\nReceived signal {signum}, shutting down...")
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)

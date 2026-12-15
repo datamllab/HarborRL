@@ -1,0 +1,269 @@
+"""One Hub lease per isolated rollout process, with a launch-wide generation cap.
+
+Only the supervisor talks to the Hub. Its I/O threads retain the worker/task
+pair across child death, never execute attempts and never prefetch a second
+lease. Each spawned interpreter owns its executor, gateway and process tree.
+"""
+from __future__ import annotations
+
+import multiprocessing as mp
+import os
+import signal
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from urllib.parse import urljoin
+from uuid import uuid4
+
+from .hub_client import (INITIAL_BACKOFF, MAX_BACKOFF, STATUS_REPORT_TIMEOUT, TASK_PULL_TIMEOUT,
+                         HubClientError, RolloutPuller, _http_request, _prewarm_transformers)
+
+DRAIN_SECONDS = 5
+CLEANUP_SECONDS = 10
+HEARTBEAT_TIMEOUT = 60
+
+
+def _heartbeat(pulse):
+    parent = mp.parent_process()
+    while parent.is_alive():
+        pulse.value = time.monotonic()
+        time.sleep(1)
+    # No supervisor remains to drain the process group.
+    if os.name == 'posix':
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+    os._exit(1)
+
+
+def _worker(config, channel, pulse, permits, prewarm):
+    if os.name == 'posix':
+        os.setsid()
+    else:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    threading.Thread(target=_heartbeat, args=(pulse,), daemon=True).start()
+    log = Path(config.log_dir) / 'rollout.log'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with channel, log.open('a', encoding='utf-8', buffering=1) as stream, \
+            redirect_stdout(stream), redirect_stderr(stream):
+        print(f'[ROLLOUT] {config.node_id} pid={os.getpid()}')
+        puller = RolloutPuller(config, inference_permits=permits)
+        if prewarm:
+            _prewarm_transformers()
+        channel.send('ready')
+        while True:
+            try:
+                task = channel.recv()
+            except EOFError:
+                return
+            try:
+                result = puller._run_task(task)
+            except (Exception, KeyboardInterrupt) as exc:
+                # Keep the location for diagnostics without logging request contents.
+                frame = traceback.extract_tb(exc.__traceback__)[-1]
+                print(f'[ROLLOUT] {type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}')
+                channel.send((None, f'rollout execution failed ({type(exc).__name__})'))
+                return
+            channel.send((result, None))
+
+
+def _validate_task(task):
+    request = task.get('request') or {}
+    if request.get('sandbox') is not None:
+        shared = Path(os.environ.get('HARBORRL_SANDBOX_ADMISSION_DIR', ''))
+        if not shared.is_absolute() or (shared.exists() and not shared.is_dir()):
+            raise ValueError('multi-slot sandbox requires absolute HARBORRL_SANDBOX_ADMISSION_DIR')
+    # These components form local and mirrored attempt names. Only the Hub
+    # supplies task IDs. The logical training slot is separate from our process.
+    if request.get('task_id', task['task_id']) != task['task_id']:
+        raise ValueError('conflicting rollout task_id')
+    for part in (task['task_id'], str(request.get('slot_id', '0'))):
+        if not part or part in ('.', '..') or any(c in part for c in '/\\:\0'):
+            raise ValueError('invalid rollout path component')
+
+
+def _report(puller, task_id, result, error):
+    outcome = dict(success=error is None, result=result, error=error)
+    try:
+        ack = puller._post_result(task_id, **outcome)
+        if ack.get('task_id') == task_id and ack.get('acknowledged') is True:
+            return
+    except (OSError, ValueError, HubClientError):
+        pass
+    # A lost acknowledgement must not turn a completed attempt into a failure
+    # or append a second journal record. Reconcile before resending.
+    config = puller.config
+    reply = _http_request(urljoin(config.hub_url, '/hub/rollout_tasks/status'),
+                          {'task_ids': [task_id]}, token=config.token,
+                          timeout=STATUS_REPORT_TIMEOUT, method='POST')
+    status = reply['tasks'][task_id]['status']
+    if status == ('failed' if error else 'completed'):
+        return
+    if status == 'assigned':
+        ack = puller._post_result(task_id, **outcome)
+        if ack.get('task_id') == task_id and ack.get('acknowledged') is True:
+            return
+    raise HubClientError('rollout report not acknowledged')
+
+
+class _Slot:
+    def __init__(self, ctx, config, permits, prewarm):
+        self.puller = RolloutPuller(config)
+        self.pulse = ctx.RawValue('d', time.monotonic())
+        self.channel, child = ctx.Pipe()
+        # The Hub credential stays in the parent, off the child argv and env.
+        self.process = ctx.Process(target=_worker, name=config.node_id,
+                                   args=(replace(config, token=''), child, self.pulse, permits, prewarm))
+        self.thread = None
+        self.job = None
+        try:
+            self.process.start()
+            if os.name == 'nt':
+                from .hub_pipeline_windows import ProcessJob
+                self.job = ProcessJob(self.process.sentinel)
+        except BaseException:
+            self.channel.close()
+            if self.process.pid is not None:
+                self.process.kill()
+                self.process.join(2)
+            raise
+        finally:
+            child.close()
+
+    def kill_tree(self):
+        if self.job is not None:
+            self.job.close()
+        else:
+            # Also reap runners whose group leader has already exited.
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                if self.process.is_alive():  # startup before setsid()
+                    self.process.kill()
+
+
+class RolloutPipeline:
+    def __init__(self, config, *, slots, max_inference, prewarm):
+        self.config = config
+        self.slots = slots
+        self.max_inference = max_inference
+        self.prewarm = prewarm
+        self.running = True
+        self.failed = False
+        self.stop = threading.Event()
+        self.workers = []
+
+    def _fail(self, slot, reason):
+        self.running = False
+        self.failed = True
+        self.stop.set()
+        print(f'[ROLLOUT] {slot.process.name}: {reason}', file=sys.stderr, flush=True)
+
+    def _serve(self, slot):
+        puller = slot.puller
+        try:
+            with slot.channel:
+                if slot.channel.recv() != 'ready':
+                    raise RuntimeError('slot startup failed')
+                backoff = INITIAL_BACKOFF
+                while self.running:
+                    task = puller._pull_task()
+                    if not task:
+                        self.stop.wait(backoff)
+                        backoff = min(MAX_BACKOFF, backoff * 2)
+                        continue
+                    backoff = INITIAL_BACKOFF
+                    puller.current_task = task['task_id']
+                    result, error = None, 'rollout cancelled before execution'
+                    if self.running:
+                        try:
+                            _validate_task(task)
+                            slot.channel.send(task)
+                            result, error = slot.channel.recv()
+                            if not error and result.get('success') is not True:
+                                error = 'runner reported a failed terminal'
+                        except ValueError as exc:
+                            error = str(exc)
+                        except Exception as exc:
+                            error = f'rollout slot failed ({type(exc).__name__})'
+                        if error:
+                            self._fail(slot, error)
+                    try:
+                        _report(puller, task['task_id'], result, error)
+                    finally:
+                        puller.current_task = None
+        except Exception as exc:
+            self._fail(slot, f'Hub or slot communication failed ({type(exc).__name__})')
+
+    def start(self):
+        ctx = mp.get_context('spawn')
+        permits = ctx.BoundedSemaphore(self.max_inference)
+        root = Path(self.config.working_dir or tempfile.gettempdir())
+        logs = Path(self.config.log_dir or root)
+        launch = 'rollout-' + uuid4().hex[:12]
+        print(f'[ROLLOUT] {self.slots} slots, inference cap {self.max_inference}, logs {logs / launch}',
+              flush=True)
+        try:
+            for index in range(self.slots):
+                if not self.running:
+                    break
+                suffix = f'slot-{index}'
+                config = replace(self.config, node_id=f'{self.config.node_id}-{suffix}',
+                                 working_dir=str(root / launch / suffix), log_dir=str(logs / launch / suffix))
+                self.workers.append(_Slot(ctx, config, permits, self.prewarm))
+            for slot in self.workers:
+                if not self.running:
+                    break
+                slot.thread = threading.Thread(target=self._serve, args=(slot,), daemon=True,
+                                               name=slot.process.name)
+                slot.thread.start()
+            while self.running:
+                for slot in self.workers:
+                    if not slot.process.is_alive() or time.monotonic() - slot.pulse.value > HEARTBEAT_TIMEOUT:
+                        self._fail(slot, 'process exited or heartbeat expired')
+                        break
+                self.stop.wait(0.05)
+        finally:
+            self.running = False
+            self.stop.set()
+            self._drain()
+        if self.failed:
+            raise RuntimeError('rollout pipeline stopped after a slot failure')
+
+    def _drain(self):
+        for slot in self.workers:
+            if slot.thread is None:
+                slot.channel.close()
+        deadline = time.monotonic() + DRAIN_SECONDS
+        for slot in self.workers:
+            slot.process.join(max(0, deadline - time.monotonic()))
+        if os.name == 'posix':
+            # Interrupt asyncio.run in the leader first so the existing runner
+            # cancellation and sandbox reconciliation finally blocks can run.
+            for slot in self.workers:
+                if slot.process.is_alive():
+                    try:
+                        os.kill(slot.process.pid, signal.SIGINT)
+                    except ProcessLookupError:
+                        pass
+            deadline = time.monotonic() + CLEANUP_SECONDS
+            for slot in self.workers:
+                slot.process.join(max(0, deadline - time.monotonic()))
+        for slot in self.workers:
+            slot.kill_tree()
+        # A GET already on the wire may still assign a lease. Let its owner
+        # report cancellation, including the bounded acknowledgement recovery.
+        deadline = time.monotonic() + TASK_PULL_TIMEOUT + 3 * STATUS_REPORT_TIMEOUT + 1
+        for slot in self.workers:
+            slot.process.join(2)
+            if slot.thread is not None:
+                slot.thread.join(max(0, deadline - time.monotonic()))
+                if slot.thread.is_alive():
+                    self._fail(slot, 'Hub drain deadline exceeded')
+            if slot.process.is_alive():
+                self._fail(slot, 'process did not exit')
+            else:
+                slot.process.close()

@@ -97,6 +97,8 @@ def launch_plan(config):
         'HARBORRL_CONSISTENCY_MODE': c['consistency']['mode'],
     }
     environment['HARBORRL_NATIVE_RUNNER_TRANSPORT'] = c['harbor'].get('runner_transport', 'ssh')
+    if 'dynamic_sampling_max_extra_groups' in c['sampling']:
+        environment['HARBORRL_NATIVE_DYNAMIC_SAMPLING_MAX_EXTRA_GROUPS'] = c['sampling']['dynamic_sampling_max_extra_groups']
     if c['training'].get('seed') is not None:
         environment['HARBORRL_TRAINING_SEED'] = c['training']['seed']
     if c['training'].get('resume') is not None:
@@ -126,6 +128,7 @@ def field_usage():
         usage.setdefault(f"{section}.{field}", []).append(f"environment:{name}")
     usage.update({
         "execution.backend": ["schema:harbor_job"],
+        "sampling.dynamic_sampling_max_extra_groups": ["environment:HARBORRL_NATIVE_DYNAMIC_SAMPLING_MAX_EXTRA_GROUPS"],
         "harness.name": ["schema:claude_code", "runner:Claude Code"],
         "harbor.version": ["preflight:worker runtime version"],
         "training.backend_contract": ["environment:HARBORRL_NATIVE_SLIME_CONTRACT", "preflight:backend hooks"],

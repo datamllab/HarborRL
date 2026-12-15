@@ -21,11 +21,13 @@ FIELDS = {
     'model': {'checkpoint', 'reference', 'args_file'},
     'training': {'num_rollout', 'learning_rate', 'save_interval', 'backend_contract', 'seed', 'export_hf',
                  'resume', 'max_tokens_per_gpu', 'max_ckpt_keep'},
-    'sampling': {'group_size', 'groups_per_batch', 'max_attempts', 'max_tokens', 'max_context'},
+    'sampling': {'group_size', 'groups_per_batch', 'max_attempts', 'max_tokens', 'max_context',
+                 'dynamic_sampling_max_extra_groups'},
     'deployment': {'layout', 'num_gpus', 'actor_gpus', 'rollout_gpus', 'actor_tensor_parallel_size', 'rollout_gpus_per_engine'},
     'output': {'root'},
 }
-OPTIONAL = {'profiling': set(PROFILING_DEFAULTS), 'harbor': {'runner_transport', 'environment'},
+OPTIONAL = {'sampling': {'dynamic_sampling_max_extra_groups'},
+            'profiling': set(PROFILING_DEFAULTS), 'harbor': {'runner_transport', 'environment'},
             'training': {'seed', 'export_hf', 'resume', 'max_tokens_per_gpu', 'max_ckpt_keep'}}
 
 
@@ -105,7 +107,11 @@ def validate(config, path):
         expanded = Path(value).expanduser()
         absolute = expanded if expanded.is_absolute() else Path(path).parent / expanded
         config[section][key] = str(Path(os.path.abspath(absolute)))
-    for section, keys in [('sampling', FIELDS['sampling']), ('deployment', FIELDS['deployment'] - {'layout'}),
+    extra = config['sampling'].get('dynamic_sampling_max_extra_groups', 0)
+    if type(extra) is not int or extra < 0:
+        raise ValueError('sampling.dynamic_sampling_max_extra_groups must be a nonnegative integer')
+    for section, keys in [('sampling', FIELDS['sampling'] - OPTIONAL['sampling']),
+                          ('deployment', FIELDS['deployment'] - {'layout'}),
                           ('training', {'num_rollout','save_interval','max_tokens_per_gpu','max_ckpt_keep'}),
                           ('gateway', {'port'})]:
         for key in keys:

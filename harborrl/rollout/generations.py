@@ -149,6 +149,18 @@ class GenerationJournal:
         if len(set(trajectory_ids)) != len(trajectory_ids):
             raise ValueError('duplicate trajectory in rollout generation')
         groups = inputs.get('groups')
+        if 'candidates' in inputs:
+            # A bounded candidate pool can yield only an ordered subsequence.
+            # Ordinary generations still have to return every frozen group.
+            candidates = inputs['candidates']
+            positions = {generation_group_id(rollout_id, generation, item['group_index']): i
+                         for i, item in enumerate(candidates)}
+            selected = [positions.get(group[0]['group_id'], -1) for group in ids]
+            if (groups is not None or len(positions) != len(candidates)
+                    or len(ids) != inputs['target_groups'] or -1 in selected
+                    or selected != sorted(set(selected))):
+                raise ValueError('rollout candidate membership or order changed')
+            groups = [candidates[i] for i in selected]
         if groups is not None:
             if len(groups) != len(ids) or len({g['group_index'] for g in groups}) != len(groups):
                 raise ValueError('rollout group membership changed')

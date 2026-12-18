@@ -1,22 +1,24 @@
-"""Import local math problems into a new, split-locked task directory."""
+"""Import local math tasks or index and sample larger text datasets."""
 
 import argparse
 import hashlib
 import io
 import json
 import re
+import sqlite3
 import sys
 import tempfile
 from collections import Counter
 from decimal import Decimal
+from itertools import islice
 from pathlib import Path
 
+from harborrl.data import shards
+from harborrl.data._records import SPLITS, _column, _invalid_number, _text, _unique, encode_line
 from harborrl.math.data import GSM_NUMBER, LATEX_REFERENCE, NUMBER, VERIFIERS, load_tasks
 from harborrl.trajectories.native import digest, encode
 
 LIMIT = 16 * 1024 * 1024
-SPLITS = ("train", "validation", "test")
-_LINE_ESCAPES = str.maketrans({"\x85": r"\u0085", "\u2028": r"\u2028", "\u2029": r"\u2029"})
 
 
 def _read(path, remaining=LIMIT):
@@ -27,19 +29,6 @@ def _read(path, remaining=LIMIT):
     if len(data) > remaining:
         raise ValueError(f"Input exceeds the 16 MiB limit: {path.name}")
     return data
-
-
-def _unique(pairs):
-    result = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError(f"duplicate JSON field {name!r}")
-        result[name] = value
-    return result
-
-
-def _invalid_number(value):
-    raise ValueError(f"invalid JSON number {value}")
 
 
 _DECODER = json.JSONDecoder(
@@ -169,26 +158,6 @@ def _rows(path, info):
         yield from _json_rows(raw, array)
 
 
-def _text(value, field):
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field} must be a nonempty string")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"{field} is not valid UTF-8 text") from exc
-    return value
-
-
-def _column(row, explicit, aliases, flag):
-    if explicit is not None:
-        return explicit
-    matches = [name for name in aliases if name in row]
-    if len(matches) != 1:
-        reason = "ambiguous" if matches else "missing"
-        raise ValueError(f"{reason} {'/'.join(aliases)} column, specify {flag}")
-    return matches[0]
-
-
 def _reference(value, column, verifier):
     field = f"reference ({column})"
     if type(value) in (int, float, Decimal):
@@ -262,7 +231,7 @@ def _write_tasks(args, path, info):
                 raise ValueError(f"line {line}: duplicate task_id (first line {task_lines[task_id]})")
             task_lines[task_id] = line
             # Escape Unicode line separators too, since load_tasks uses str.splitlines().
-            data = encode(task).decode().translate(_LINE_ESCAPES).encode() + b"\n"
+            data = encode_line(task)
             if stream.tell() + len(data) > LIMIT:
                 raise ValueError(f"line {line}: tasks.jsonl exceeds the 16 MiB limit")
             stream.write(data)
@@ -299,9 +268,63 @@ def _import(args):
     return info
 
 
+def _shard_commands(commands):
+    index = commands.add_parser(
+        "index", allow_abbrev=False, help="Index a UTF-8 JSONL or CSV file in input order",
+        description="Create a new text index. Input and encoded row budgets include line endings. "
+                    "Split values may be train, validation or test. Source and license apply to every row.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog="Example: harborrl data index rows.csv --input-column q --target-column a "
+               "--source example --license MIT --output dataset",
+    )
+    index.add_argument("input", type=Path, metavar="INPUT")
+    index.add_argument("--output", type=Path, required=True, metavar="NEW_DIR")
+    index.add_argument("--format", dest="file_format", choices=("jsonl", "csv"), help="Override file extension")
+    index.add_argument("--source", required=True)
+    index.add_argument("--license", required=True)
+    index.add_argument("--input-column", help="Text field, inferred from input, text, prompt or question")
+    index.add_argument("--id-column", help="Use sample_id, id or task_id if present, otherwise hash the row")
+    index.add_argument("--target-column", help="Optional target, answer or reference field")
+    index.add_argument("--split-column", help="Optional split field")
+    index.add_argument("--shard-rows", type=int, default=shards.DEFAULT_SHARD_ROWS, help="Rows per shard at most")
+    index.add_argument("--shard-bytes", type=int, default=shards.DEFAULT_SHARD_BYTES, help="Bytes per shard at most")
+    index.add_argument("--max-row-bytes", type=int, default=shards.MAX_ROW_BYTES, help="Raw and encoded row limit")
+    index.add_argument("--json", action="store_true", help="Print the index summary as JSON")
+
+    sample = commands.add_parser(
+        "sample", allow_abbrev=False, help="Read or resume a contiguous sample of indexed rows",
+        description="Write JSONL to stdout and the next cursor to stderr. Each visited shard is verified first.",
+        epilog="Example: harborrl data sample dataset --limit 2 --json. "
+               "Pass the returned cursor to --cursor to continue.",
+    )
+    sample.add_argument("input", type=Path, metavar="INDEX_DIR")
+    sample.add_argument("--limit", type=int, default=1, help="Read 0 to 100 rows (default: 1)")
+    sample.add_argument("--cursor", help="DATASET_DIGEST:OFFSET from a previous sample")
+    sample.add_argument("--for-import", action="store_true",
+                        help="Map labeled rows to task_id, prompt and reference for data import. "
+                             "Verifier, split leakage and 16 MiB checks still apply on import.")
+    sample.add_argument("--json", action="store_true", help="Print samples, summary and cursor as one JSON object")
+
+
+def _sample(args):
+    if not 0 <= args.limit <= 100:
+        raise ValueError("--limit must be between 0 and 100")
+    reader = shards.ShardReader(args.input, cursor=args.cursor)
+    rows = list(islice(reader, args.limit))
+    if args.for_import:
+        for row in rows:
+            if "target" not in row:
+                raise ValueError("--for-import requires a target for every selected sample")
+            row["task_id"] = row.pop("sample_id")
+            row["prompt"] = row.pop("input")
+            row["reference"] = row.pop("target")
+    return dict(samples=rows, count=len(rows), cursor=reader.cursor, done=reader.done, summary=reader.summary)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="harborrl data", description=__doc__)
-    command = parser.add_subparsers(required=True).add_parser("import", allow_abbrev=False)
+    commands = parser.add_subparsers(required=True, dest="command")
+    command = commands.add_parser("import", allow_abbrev=False, help="Import local math tasks (16 MiB)")
     command.add_argument("input", type=Path, metavar="INPUT", help="JSONL, JSON array, Parquet or saved HF directory")
     command.add_argument("--output", type=Path, required=True, metavar="NEW_DIR")
     command.add_argument("--source", required=True)
@@ -315,18 +338,35 @@ def main(argv=None):
     command.add_argument("--answer-column", help="default: infer answer or reference")
     command.add_argument("--split", choices=SPLITS, default="train", help="fallback for rows without split")
     command.add_argument("--json", action="store_true")
+    _shard_commands(commands)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return exc.code
     try:
-        info = _import(args)
-    except (ValueError, TypeError, KeyError, OSError, ArithmeticError, RecursionError) as exc:
+        if args.command == "index":
+            info = shards.index_dataset(
+                args.input, args.output, source=args.source, license=args.license, file_format=args.file_format,
+                id_column=args.id_column, input_column=args.input_column, target_column=args.target_column,
+                split_column=args.split_column, shard_rows=args.shard_rows, shard_bytes=args.shard_bytes,
+                max_row_bytes=args.max_row_bytes,
+            )
+        elif args.command == "sample":
+            info = _sample(args)
+        else:
+            info = _import(args)
+    except (ValueError, TypeError, KeyError, OSError, ArithmeticError, RecursionError, sqlite3.Error) as exc:
         message = f"{args.input}: {exc}"
         print(json.dumps({"error": message}) if args.json else message, file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(info, sort_keys=True))
+    elif args.command == "index":
+        print(f"Indexed {info['count']} samples in {info['shard_count']} shards at {args.output}")
+    elif args.command == "sample":
+        for row in info["samples"]:
+            print(json.dumps(row, sort_keys=True))
+        print(f"Cursor: {info['cursor']}", file=sys.stderr)
     else:
         print(f"Imported {info['count']} tasks into {args.output}")
     return 0

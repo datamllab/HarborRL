@@ -4,7 +4,7 @@ import json
 import pytest
 
 from harborrl.backends.slime_v032.hub_rollout_client import HubRolloutError, load_attempt_ir
-from harborrl.trajectories.native import digest, publish
+from harborrl.trajectories.native import RewardProfile, digest, publish
 
 
 @pytest.mark.parametrize('mirror', [None, '', 'relative/attempts'])
@@ -23,7 +23,9 @@ def test_worker_requires_shared_mirror_before_starting_attempt(monkeypatch, tmp_
         executor.execute({})
     assert not run_root.exists()
 
-def test_worker_publishes_ir_to_configured_shared_storage(monkeypatch, tmp_path):
+
+@pytest.mark.parametrize('profile', [{}, {'key': 'score', 'scale': 0.5, 'offset': 0.25, 'raw_range': None}])
+def test_worker_publishes_ir_to_configured_shared_storage(monkeypatch, tmp_path, profile):
     from types import SimpleNamespace
     from harborrl.deployment import hub_rollout_executor
     from harborrl.rollout.harbor_job import coordinator
@@ -39,9 +41,11 @@ def test_worker_publishes_ir_to_configured_shared_storage(monkeypatch, tmp_path)
 
     async def attempt(identity, *, root, **kwargs):
         root.mkdir(parents=True, exist_ok=True)
-        ir = {'identity': {'policy_version': identity.policy_version},
+        assert kwargs['reward_profile'] == RewardProfile(**profile)
+        assert identity.reward_digest == kwargs['reward_profile'].digest
+        ir = {'identity': identity.to_dict(),
               'readiness': 'RL_READY', 'integrity_errors': [],
-              'evaluation': {'training_reward': 1.0}}
+              'evaluation': kwargs['reward_profile'].resolve({'score': 1, 'reward': 1})}
         publish(root / 'trajectory.v2.json', ir)
         publish(root / 'evaluation.json', ir['evaluation'])
         return ir
@@ -51,7 +55,12 @@ def test_worker_publishes_ir_to_configured_shared_storage(monkeypatch, tmp_path)
         run_root=tmp_path / 'worker', task_path=tmp_path / 'task',
         profile={'model': 'policy'}, runner_python='python', source_dir='.',
         gateway_host='127.0.0.1', log=lambda _: None)
-    result = executor.execute({'task_id': 'task-1', 'task_digest': 'task-sha', 'synthetic': True})
+    request = {'task_id': 'task-1', 'task_digest': 'task-sha', 'synthetic': True}
+    if profile:
+        request['reward_profile'] = profile
+    result = executor.execute(request)
+    with pytest.raises(HubRolloutError, match='reward digest mismatch'):
+        load_attempt_ir('task-1', result, expected_reward_digest='different')
     expected = mirror / 'task-1-0' / 'trajectory.v2.json'
     assert result['ir_path'] == str(expected)
     assert load_attempt_ir('task-1', result, expected_policy_version='1') == json.loads(

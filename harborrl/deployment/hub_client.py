@@ -23,10 +23,13 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+
+from harborrl.deployment.hub_protocol import MAX_WAIT_S, wait_seconds
 
 # Exponential backoff parameters
 INITIAL_BACKOFF = 1.0
@@ -56,6 +59,10 @@ class PullerConfig:
     profile_path: str = None
     task_path: str = None
     gateway_host: str = None
+    pull_wait_s: float = 0
+
+    def __post_init__(self):
+        self.pull_wait_s = wait_seconds(self.pull_wait_s)
 
 
 class HubClientError(Exception):
@@ -94,6 +101,8 @@ def _http_request(url, data=None, *, token=None, timeout=30, method=None, header
         raise HubClientError(f"HTTP {exc.code}: {message}") from exc
     except URLError as exc:
         raise HubClientError(f"Network error: {exc.reason}") from exc
+    except (HTTPException, OSError, ValueError) as exc:
+        raise HubClientError('incomplete Hub response') from exc
 
 
 class BasePuller:
@@ -104,6 +113,7 @@ class BasePuller:
         self.running = False
         self.current_task = None
         self.task_lock = threading.RLock()
+        self.last_pull_waited = False
         self._backoff = INITIAL_BACKOFF
 
     def start(self):
@@ -126,11 +136,17 @@ class BasePuller:
         while self.running:
             try:
                 task = self._pull_task()
+                if not self.running:
+                    if task:
+                        self._report(task['task_id'], success=False, error='task cancelled before execution')
+                    break
                 if task:
                     self._backoff = INITIAL_BACKOFF  # Reset backoff on success
                     self._execute_task(task)
+                elif self.last_pull_waited:
+                    self._backoff = INITIAL_BACKOFF
                 else:
-                    # No task available, back off
+                    # Old servers may ignore the optional wait. Keep their idle backoff.
                     time.sleep(self._backoff)
                     self._backoff = min(self._backoff * BACKOFF_MULTIPLIER, MAX_BACKOFF)
             except KeyboardInterrupt:
@@ -303,6 +319,11 @@ class RolloutPuller(BasePuller):
     def _pull_task(self):
         """GET /pull/rollout_task with the X-Worker-ID header."""
         url = urljoin(self.config.hub_url, '/pull/rollout_task')
+        self.last_pull_waited = False
+        wait_s = self.config.pull_wait_s
+        if wait_s:
+            url += f'?wait_s={wait_s}'
+        started = time.monotonic()
         try:
             response = _http_request(
                 url, token=self.config.token, timeout=TASK_PULL_TIMEOUT,
@@ -313,6 +334,9 @@ class RolloutPuller(BasePuller):
             raise
         if response and response.get('task_id'):
             return response
+        # Only skip exponential backoff after a full idle wait, never after
+        # a quick response from a legacy, saturated or stopping server.
+        self.last_pull_waited = bool(wait_s and time.monotonic() - started >= max(wait_s, .05))
         return None
 
     def _post_result(self, task_id, *, success, result=None, error=None):
@@ -334,7 +358,7 @@ class RolloutPuller(BasePuller):
     def _report(self, task_id, **outcome):
         try:
             self._post_result(task_id, **outcome)
-        except HubClientError as exc:
+        except (OSError, ValueError, HubClientError) as exc:
             print(f"[ROLLOUT] Result report failed: {exc}", flush=True)
 
     def _run_task(self, task):
@@ -423,11 +447,15 @@ def main():
     parser.add_argument('--prewarm-transformers', action='store_true',
                         help='Import AutoTokenizer before the first rollout pull')
 
+    parser.add_argument('--pull-wait-s', type=wait_seconds, default=0,
+                        help=f'Rollout long poll in seconds (default: 0, capped at {MAX_WAIT_S})')
     parser.add_argument('--rollout-slots', type=int, choices=(1, 2, 4, 8),
                         help='Independent rollout processes per worker (default: 1)')
     parser.add_argument('--max-inflight-inference', type=int,
                         help='Generation calls across all slots (default: slot count for multi-slot)')
     args = parser.parse_args()
+    if args.pull_wait_s and args.node_type != 'rollout':
+        parser.error('--pull-wait-s requires --node-type rollout')
     if args.rollout_slots is not None or args.max_inflight_inference is not None:
         if args.node_type != 'rollout' or not args.profile:
             parser.error('pipeline options require --node-type rollout and --profile')
@@ -459,6 +487,7 @@ def main():
         profile_path=args.profile,
         task_path=args.task_path,
         gateway_host=args.gateway_host,
+        pull_wait_s=args.pull_wait_s,
     )
 
     if args.node_type == 'gpu':

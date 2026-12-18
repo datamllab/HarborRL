@@ -99,10 +99,22 @@ def _report(puller, task_id, result, error):
     reply = _http_request(urljoin(config.hub_url, '/hub/rollout_tasks/status'),
                           {'task_ids': [task_id]}, token=config.token,
                           timeout=STATUS_REPORT_TIMEOUT, method='POST')
-    status = reply['tasks'][task_id]['status']
-    if status == ('failed' if error else 'completed'):
+    state = reply['tasks'][task_id]
+    status = state['status']
+    if state.get('report_digest'):
+        from harborrl.trajectories.native import digest
+        envelope = {'success': False, 'error': error} if error else {'success': True, 'result': result}
+        if state['report_digest'] != digest(envelope):
+            raise HubClientError('conflicting rollout report')
         return
-    if status == 'assigned':
+    if status == ('failed' if error else 'completed'):
+        # Older Hubs do not return a report digest.
+        if error and state.get('error') == error:
+            return
+        if not error and state.get('result') == {'success': True, 'result': result}:
+            return
+    # Only a digest-aware Hub guarantees idempotence if the first POST is still in flight.
+    if status == 'assigned' and 'report_digest' in state:
         ack = puller._post_result(task_id, **outcome)
         if ack.get('task_id') == task_id and ack.get('acknowledged') is True:
             return
@@ -218,6 +230,9 @@ class RolloutPipeline:
                 while self.running:
                     task = puller._pull_task()
                     if not task:
+                        if puller.last_pull_waited:
+                            backoff = INITIAL_BACKOFF
+                            continue
                         self.stop.wait(backoff)
                         backoff = min(MAX_BACKOFF, backoff * 2)
                         continue

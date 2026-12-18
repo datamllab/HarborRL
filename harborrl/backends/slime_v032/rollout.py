@@ -326,6 +326,8 @@ async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, con
     client = client_from_environment()
     config = config or hub_dispatch_config()
     options, sandbox, timeout = config
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise HubRolloutError('HARBORRL_HUB_ROLLOUT_TIMEOUT_S must be finite and positive')
     deadline = time.monotonic() + timeout
     # Service mode has the manager announce/activate the serving pool and
     # publish the locked record; hub mode inlines it: read what the local
@@ -336,19 +338,39 @@ async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, con
     policy_version = await hub_policy_version(args, expected_version)
 
     params = config.sampling(args) if expected_version is not None else sampling_params(args)
-    submitted = []  # (group, slot_id, task_id, request)
+    prepare = getattr(client, 'prepare_dispatch', None)
+    batch_size = await asyncio.to_thread(prepare, deadline) if prepare and groups else 1
+    submitted = []
+    pending_ids = set()
+    chunk = []
+
+    async def submit_chunk():
+        if time.monotonic() >= deadline:
+            raise HubRolloutError('hub rollout deadline reached during submission')
+        if batch_size == 1:
+            ids = [await asyncio.to_thread(client.submit_attempt, chunk[0][1])]
+        else:
+            ids = await asyncio.to_thread(client.submit_batch, [request for _, request in chunk])
+        for (group_tasks, request), task_id in zip(chunk, ids, strict=True):
+            if task_id in pending_ids:
+                raise HubRolloutError('duplicate task in Hub rollout')
+            pending_ids.add(task_id)
+            group_tasks.append((request['slot_id'], task_id, request))
+        chunk.clear()
+
     for group in groups:
         base = service_group_request(group, params, rollout_id, policy_version)
-        for slot in base["slots"]:
+        group_tasks = []
+        submitted.append((group, group_tasks))
+        for slot in base['slots']:
             request_ = hub_attempt_request(base, slot, task_path=base['task']['path'], **options)
             if sandbox is not None:
-                request_["sandbox"] = sandbox
-            task_id = await asyncio.to_thread(client.submit_attempt, request_)
-            submitted.append((group, slot["slot_id"], task_id, request_))
-
-    pending_ids = {task_id for _, _, task_id, _ in submitted}
-    if expected_version is not None and len(pending_ids) != len(submitted):
-        raise HubRolloutError('duplicate task in Hub rollout')
+                request_['sandbox'] = sandbox
+            chunk.append((group_tasks, request_))
+            if len(chunk) == batch_size:
+                await submit_chunk()
+    if chunk:
+        await submit_chunk()
     completed = {}
     while pending_ids:
         if time.monotonic() > deadline:
@@ -356,28 +378,29 @@ async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, con
                 f"hub rollout deadline reached with {len(pending_ids)} tasks pending")
         response = await asyncio.to_thread(client.task_status, list(pending_ids))
         statuses = response.get("tasks", {})
+        if set(statuses) != pending_ids:
+            raise HubRolloutError('Hub status response does not match pending tasks')
         for task_id, state in statuses.items():
             status = state.get("status")
             if status == "completed":
                 completed[task_id] = state.get("result")
                 pending_ids.discard(task_id)
-            elif status in ("failed", "unknown"):
+            elif status in ("failed", "unknown", "cancelled"):
                 raise HubRolloutError(
                     f"hub task {task_id} {status}: {state.get('error', '')}")
-        if pending_ids:
-            await asyncio.sleep(client.poll_interval)
+        if pending_ids and not response.get('long_poll'):
+            await asyncio.sleep(min(client.poll_interval, max(0, deadline - time.monotonic())))
 
     ir_groups = []
-    for group in groups:
-        group_tasks = [(slot_id, task_id, request_)
-                       for g, slot_id, task_id, request_ in submitted if g is group]
+    for group, group_tasks in submitted:
         group_tasks.sort(key=lambda item: int(item[0]))
         trajectories = []
         for slot_id, task_id, request_ in group_tasks:
             ir = load_attempt_ir(
                 task_id, completed[task_id],
                 expected_policy_version=policy_version,
-                expected_task_digest=request_.get("task_digest") or None)
+                expected_task_digest=request_.get("task_digest") or None,
+                expected_reward_digest=digest(request_['reward_profile']))
             if expected_version is not None:
                 identity = ir['identity']
                 if (identity['run_id'] != client.run_id

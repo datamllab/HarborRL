@@ -210,7 +210,8 @@ class RolloutExecutor:
                               profiling=group_request.get('profiling', {}).get('settings'),
                               profile_root=group_request.get('profiling', {}).get('root'),
                               max_output_tokens=max_output_tokens)
-            server = make_server(gateway, host='0.0.0.0', port=0)
+            bind = '127.0.0.1' if self.gateway_host == '127.0.0.1' else '0.0.0.0'
+            server = make_server(gateway, host=bind, port=0)
             port = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, daemon=True,
                                       name=f'hub-gateway-{task_id}')
@@ -225,7 +226,7 @@ class RolloutExecutor:
                 from harborrl.trajectories.native import Identity, RewardProfile, digest
 
             with stage('rollout.hub.prepare_attempt'):
-                default_reward = RewardProfile()
+                reward_profile = RewardProfile(**group_request.get('reward_profile', {}))
                 identity = Identity(
                     run_id=run_id,
                     batch_id=group_request.get('batch_id', 'batch'),
@@ -236,13 +237,10 @@ class RolloutExecutor:
                     task_digest=group_request.get('task_digest', ''),
                     policy_version=group_request.get('policy_version', '1'),
                     harness_digest=digest(self.profile),
-                    reward_digest=default_reward.digest,
+                    reward_digest=reward_profile.digest,
                     sampling_digest=group_request.get('sampling_digest')
                     or sampling_digest_for(max_output_tokens, group_request.get('stop')),
                 )
-
-                reward_profile = RewardProfile(
-                    **group_request['reward_profile']) if group_request.get('reward_profile') else default_reward
 
             ir = asyncio.run(run_attempt(
                 identity,

@@ -11,8 +11,14 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from dataclasses import asdict
+from http.client import HTTPException
 from pathlib import Path
 from urllib import request, error
+
+from harborrl.deployment.hub_protocol import MAX_BATCH_SIZE, wait_seconds
+from harborrl.trajectories.native import RewardProfile, encode
 
 
 class HubRolloutError(RuntimeError):
@@ -25,13 +31,26 @@ class HubRolloutClient:
     """Synchronous urllib client; safe to call from asyncio.to_thread."""
 
     def __init__(self, hub_url, run_id, token, *, timeout=120,
-                 poll_interval=2.0, opener=None):
+                 poll_interval=2.0, opener=None, wait_s=0, submit_batch_size=1):
         self.base_url = hub_url.rstrip("/")
         self.run_id = run_id
         self.token = token
         self.timeout = timeout
         self.poll_interval = poll_interval
         self.opener = opener or request.build_opener(request.ProxyHandler({}))
+        self.deadline = None
+        self.wait_s = wait_seconds(wait_s)
+        if type(submit_batch_size) is not int or not 1 <= submit_batch_size <= MAX_BATCH_SIZE:
+            raise ValueError(f'submit_batch_size must be in 1..{MAX_BATCH_SIZE}')
+        self.submit_batch_size = submit_batch_size
+
+    def _timeout(self):
+        if self.deadline is None:
+            return self.timeout
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise HubRolloutError('hub rollout deadline reached')
+        return min(remaining, self.timeout)
 
     def _request(self, method, path, body=None):
         url = f"{self.base_url}{path}"
@@ -41,7 +60,7 @@ class HubRolloutClient:
             headers["X-Api-Key"] = self.token
         req = request.Request(url, data=data, headers=headers, method=method)
         try:
-            with self.opener.open(req, timeout=self.timeout) as response:
+            with self.opener.open(req, timeout=self._timeout()) as response:
                 return json.load(response)
         except error.HTTPError as exc:
             try:
@@ -53,25 +72,58 @@ class HubRolloutClient:
                 f"{method} {path}: {error_payload.get('type')}: "
                 f"{error_payload.get('message')}",
                 status=exc.code, code=error_payload.get("type")) from exc
-        except (error.URLError, OSError, ValueError) as exc:
+        except (error.URLError, OSError, ValueError, HTTPException) as exc:
             raise HubRolloutError(f"{method} {path}: {exc}", code="transport") from exc
 
     def submit_attempt(self, attempt_request):
         """Idempotent per (run, rollout, group, slot); returns task_id."""
         payload = self._request("POST", "/hub/rollout_tasks",
                                 {"run_id": self.run_id, "request": attempt_request})
-        task_id = payload.get("task_id")
-        if not task_id:
-            raise HubRolloutError(f"hub submit returned no task_id: {payload}")
+        return self._task_id(payload)
+
+    @staticmethod
+    def _task_id(payload):
+        task_id = payload.get('task_id') if isinstance(payload, dict) else None
+        if not isinstance(task_id, str) or not task_id:
+            raise HubRolloutError('Hub submit returned no task_id, outcome unknown')
         return task_id
 
+    def prepare_dispatch(self, deadline):
+        """Only negotiate on a read. Never replay a POST after an ambiguous reply."""
+        self.deadline = deadline
+        if self.submit_batch_size == 1:
+            return 1
+        try:
+            capabilities = self._request('GET', '/hub/rollout_tasks/capabilities')
+        except HubRolloutError as exc:
+            if exc.status in (404, 405, 501):
+                return 1
+            raise
+        size = capabilities.get('max_batch_size', 1)
+        if type(size) is not int or size < 1:
+            raise HubRolloutError('invalid Hub batch capability')
+        return min(self.submit_batch_size, size)
+
+    def submit_batch(self, attempts):
+        if not 1 <= len(attempts) <= self.submit_batch_size:
+            raise HubRolloutError('invalid Hub submission batch size')
+        reply = self._request('POST', '/hub/rollout_tasks/batch',
+                              {'run_id': self.run_id, 'requests': attempts})
+        tasks = reply.get('tasks') if isinstance(reply, dict) else None
+        if not isinstance(tasks, list) or len(tasks) != len(attempts):
+            raise HubRolloutError('invalid Hub batch acknowledgement, outcome unknown')
+        return [self._task_id(task) for task in tasks]
+
     def task_status(self, task_ids):
-        return self._request("POST", "/hub/rollout_tasks/status",
-                             {"task_ids": list(task_ids)})
+        body = {'task_ids': list(task_ids)}
+        if self.wait_s:
+            # Keep room for HTTP framing and the response within both deadlines.
+            body['wait_s'] = min(self.wait_s, self._timeout() * .8)
+        return self._request('POST', '/hub/rollout_tasks/status', body)
 
 
 def load_attempt_ir(task_id, result, *, expected_policy_version=None,
-                    expected_task_digest=None):
+                    expected_task_digest=None, expected_reward_digest=None):
     """Read the trajectory IR from shared storage and verify its seal."""
     if not isinstance(result, dict):
         raise HubRolloutError(f"task {task_id} reported no result body")
@@ -107,6 +159,8 @@ def load_attempt_ir(task_id, result, *, expected_policy_version=None,
             f"!= locked {expected_policy_version!r}")
     if expected_task_digest and identity.get("task_digest") != expected_task_digest:
         raise HubRolloutError(f"task {task_id} task digest mismatch")
+    if expected_reward_digest and identity.get('reward_digest') != expected_reward_digest:
+        raise HubRolloutError(f'task {task_id} reward digest mismatch')
     if ir.get("readiness") != "RL_READY":
         raise HubRolloutError(
             f"task {task_id} IR readiness {ir.get('readiness')!r} is not RL_READY")
@@ -153,6 +207,12 @@ def hub_attempt_request(group_request, slot, *, serving_endpoint, hf_ckpt,
     """
     task = group_request["task"]
     sampling = group_request.get("sampling", {})
+    profile = RewardProfile(**task.get('reward_profile', {}))
+    if reward_profile is not None:
+        override = RewardProfile(**reward_profile)
+        if 'reward_profile' in task and override.digest != profile.digest:
+            raise ValueError('Hub reward profile conflicts with task lock')
+        profile = override
     if type(audited_raw_logprobs) is not bool:
         raise ValueError("audited_raw_logprobs must be boolean")
     if 'rollout_generation' in group_request:
@@ -178,8 +238,7 @@ def hub_attempt_request(group_request, slot, *, serving_endpoint, hf_ckpt,
         # task lock (worker executes from its local mirror of the tree)
         "task_path": _rewrite_task_path(task["path"]),
         "task_digest": task.get("task_digest", ""),
-        "reward_profile": reward_profile or {"key": "reward", "scale": 1.0,
-                                             "offset": 0.0, "raw_range": [0.0, 1.0]},
+        "reward_profile": json.loads(encode(asdict(profile))),
         # generation
         "model_tag": model_tag,
         "serving_endpoint": serving_endpoint,
@@ -223,4 +282,8 @@ def client_from_environment():
     if token_file:
         token = Path(token_file).read_text().strip()
     run_id = os.environ.get("RUN_ID") or extra.get("RUN_ID") or "adhoc"
-    return HubRolloutClient(hub_url, run_id, token)
+    size = os.environ.get('HARBORRL_HUB_SUBMIT_BATCH_SIZE', extra.get('HARBORRL_HUB_SUBMIT_BATCH_SIZE', 1))
+    if isinstance(size, str) and size.isdecimal():
+        size = int(size)
+    return HubRolloutClient(hub_url, run_id, token,
+                            wait_s=setting('HARBORRL_HUB_STATUS_WAIT_S', '0'), submit_batch_size=size)

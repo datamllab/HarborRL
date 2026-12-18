@@ -3,11 +3,27 @@ import argparse
 import os
 import sys
 
+from harborrl.backends.slime_v032.launcher import runtime_hook_arguments
 from harborrl.backends.slime_v032.scheduling import validate_native_schedule
 
 
 def validate(argv, env):
     parser = argparse.ArgumentParser(prog="Slime placement preflight", add_help=False)
+    if "HARBORRL_NATIVE_SLIME_CONTRACT" in env:
+        try:
+            hooks = runtime_hook_arguments(env)
+        except ValueError as exc:
+            parser.error(str(exc))
+        # A preset may repeat a flag (including --flag=value). Parsing only the
+        # last occurrence would hide conflicts with the launcher's assignment.
+        flags = set(hooks[::2])
+        observed = []
+        for index, arg in enumerate(argv):
+            if arg.partition("=")[0] in flags:
+                observed.extend(argv[index:index + 2])
+        if observed != hooks:
+            parser.error("Slime hook arguments must match the contract exactly once and in order")
+
     expected = {
         "--actor-num-nodes": 1,
         "--actor-num-gpus-per-node": int(env["ACTOR_GPUS"]),

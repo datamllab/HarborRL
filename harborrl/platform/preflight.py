@@ -254,19 +254,16 @@ def _doctor(plan, *, math_only=False):
 
         checks.append(_gpu_budget(config["deployment"]["num_gpus"]))
 
-    if config["training"]["backend_contract"] != "slime-legacy":
-        from harborrl.backends.slime_v032.launcher import hook_modules
-        modules = hook_modules()
-        if math_only:
-            modules.update(rollout='harborrl.backends.slime_v032.math_rollout',
-                           converter='harborrl.backends.slime_v032.math_rollout')
-            if config['algorithm']['name'] == 'opd':
-                modules.update(advantage='harborrl.backends.slime_v032.opd',
-                               loss='harborrl.backends.slime_v032.opd')
-            elif config['algorithm']['name'] == 'dapo':
-                modules.update(loss='harborrl.backends.slime_v032.dapo')
-            elif 'process_reward' in config:
-                modules.update(advantage='harborrl.backends.slime_v032.prm')
+    from harborrl.backends.slime_v032.launcher import hook_modules
+    try:
+        modules = hook_modules(
+            config["training"]["backend_contract"], backend=config["execution"]["backend"],
+            algorithm=config["algorithm"]["name"] if math_only else "grpo",
+            process_reward="process_reward" in config,
+        )
+    except ValueError as exc:
+        checks.append({"service": "training backend hook", "ok": False, "detail": str(exc)})
+    else:
         for hook_name, module_name in modules.items():
             try:
                 importlib.import_module(module_name)

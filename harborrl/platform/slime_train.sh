@@ -13,8 +13,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 die() { echo "[ERROR] $*" >&2; exit 1; }
 
 : "${SLIME_DIR:?SLIME_DIR must point to the official Slime v0.3.2 checkout}"
-[[ "${HARBORRL_NATIVE_SLIME_CONTRACT:-}" == "slime-v032" ]] \
-  || die "HARBORRL_NATIVE_SLIME_CONTRACT must be slime-v032"
+TRAIN_PYTHON="${TRAIN_PYTHON:-python3}"
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+mapfile -d '' -t CUSTOM_ARGS < <("${TRAIN_PYTHON}" -m harborrl.backends.slime_v032.launcher)
+# mapfile does not propagate the exit status of the producer.
+wait "$!" || die "Failed to resolve Slime hooks"
+((${#CUSTOM_ARGS[@]})) || die "Missing Slime hook arguments"
 SLIME_DIR="$(cd "${SLIME_DIR}" && pwd)"
 [ -f "${SLIME_DIR}/train.py" ] || die "Slime entrypoint not found: ${SLIME_DIR}/train.py"
 
@@ -140,14 +144,6 @@ if [[ "${HARBORRL_GPU_LAYOUT:-split}" == "colocate" ]]; then
   PARALLEL_ARGS+=(--colocate)
 fi
 
-CUSTOM_ARGS=(
-  --rollout-function-path harborrl.backends.slime_v032.rollout.generate_rollout
-  --custom-convert-samples-to-train-data-path harborrl.backends.slime_v032.converter.convert_samples_to_train_data
-  --custom-advantage-function-path harborrl.backends.slime_v032.advantage.compute_advantages_and_returns
-  --loss-type custom_loss
-  --custom-loss-function-path harborrl.backends.slime_v032.loss.loss_function
-  --rollout-data-postprocess-path harborrl.backends.slime_v032.postprocess.rollout_data_postprocess
-)
 TRAINING_SEED="${HARBORRL_TRAINING_SEED:-${HARBORRL_MATH_SEED:-}}"
 if [[ -n "${TRAINING_SEED}" ]]; then
   [[ "${TRAINING_SEED}" =~ ^[0-9]+$ && ${#TRAINING_SEED} -le 10 ]] || die "training seed must be an integer in 0..2147483647"
@@ -157,36 +153,17 @@ if [[ -n "${TRAINING_SEED}" ]]; then
 fi
 if [[ "${HARBORRL_EXECUTION_BACKEND:-harbor_job}" == "text_math" ]]; then
   DATA_ARGS+=(--num-steps-per-rollout "${N_SAMPLES}")
-  ADVANTAGE_MODULE=harborrl.backends.slime_v032.advantage
-  LOSS_MODULE=harborrl.backends.slime_v032.loss
   case "${HARBORRL_MATH_ALGORITHM:-grpo}" in
-    grpo) ;;
     dapo)
       : "${HARBORRL_DAPO:?DAPO requires explicit settings}"
-      LOSS_MODULE=harborrl.backends.slime_v032.dapo
-      mapfile -t DAPO_CLIP < <("${TRAIN_PYTHON:-python3}" -c \
+      mapfile -t DAPO_CLIP < <("${TRAIN_PYTHON}" -c \
         'import json,os; c=json.loads(os.environ["HARBORRL_DAPO"]); print(c["clip_low"]); print(c["clip_high"])')
       OPT_ARGS+=(--calculate-per-token-loss --eps-clip "${DAPO_CLIP[0]}" --eps-clip-high "${DAPO_CLIP[1]}")
       ;;
     opd)
       : "${HARBORRL_OPD_TEACHER:?OPD requires a frozen teacher manifest}"
-      ADVANTAGE_MODULE=harborrl.backends.slime_v032.opd
-      LOSS_MODULE=harborrl.backends.slime_v032.opd
       ;;
-    *) die "Unsupported math algorithm: ${HARBORRL_MATH_ALGORITHM}" ;;
   esac
-  if [[ -n "${HARBORRL_PROCESS_REWARD:-}" ]]; then
-    [[ "${HARBORRL_MATH_ALGORITHM:-grpo}" == "grpo" ]] || die "PRM currently requires GRPO"
-    ADVANTAGE_MODULE=harborrl.backends.slime_v032.prm
-  fi
-  CUSTOM_ARGS=(
-    --rollout-function-path harborrl.backends.slime_v032.math_rollout.generate_rollout
-    --custom-convert-samples-to-train-data-path harborrl.backends.slime_v032.math_rollout.convert_samples_to_train_data
-    --custom-advantage-function-path "${ADVANTAGE_MODULE}.compute_advantages_and_returns"
-    --loss-type custom_loss
-    --custom-loss-function-path "${LOSS_MODULE}.loss_function"
-    --rollout-data-postprocess-path harborrl.backends.slime_v032.postprocess.rollout_data_postprocess
-  )
 else
   # One update over all trajectories from all prompts in the rollout batch.
   DATA_ARGS+=(--num-steps-per-rollout 1)
@@ -205,8 +182,6 @@ TRAIN_ARGS=(
 )
 
 export CUDA_DEVICE_MAX_CONNECTIONS=1
-TRAIN_PYTHON="${TRAIN_PYTHON:-python3}"
-export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 "${TRAIN_PYTHON}" -m harborrl.backends.slime_v032.placement "${TRAIN_ARGS[@]}"
 ENTRY=("${SLIME_DIR}/train.py")
 if [[ "${HARBORRL_PROFILING_MODE:-off}" != "off" ]]; then

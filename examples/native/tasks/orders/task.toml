@@ -1,0 +1,14 @@
+# CPU replay only. No model, container or training job is started.
+# harborrl run examples/native/tasks/orders --site hub --to slime --output out --replay
+version = "1.0"
+
+[environment]
+docker_image = "python:3.11-slim"
+allow_internet = false
+
+[agent]
+max_turns = 2
+
+[verifier]
+command = "tests/test.sh"
+environment_mode = "shared"

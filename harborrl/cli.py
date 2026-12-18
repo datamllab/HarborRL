@@ -11,6 +11,14 @@ import yaml
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "run":
+        from harborrl.portable.cli import main as run_main
+
+        return run_main(argv[1:])
+    if argv and argv[0] == "bundle":
+        from harborrl.export.bundle import main as bundle_main
+
+        return bundle_main(argv[1:])
     if argv and argv[0] == "profile":
         from harborrl.profiling.cli import main as profile_main
 
@@ -56,6 +64,8 @@ def main(argv=None):
         prog="harborrl", description=__doc__, allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=("Other commands\n"
+                "  run        Replay a native order lookup on CPU without training\n"
+                "  bundle     Inspect and receive native trajectory bundles\n"
                 "  hello      Run the first-use walkthrough\n"
                 "  data       Import local math tasks with data import\n"
                 "  reward     Diagnose sample rewards with reward test\n"

@@ -27,6 +27,7 @@ TRAINING_FIELDS = {
     "consistency.worst_tokens": ("integer", "Maximum diagnostic tokens, zero through 32"),
     "execution.backend": ("string", "Task execution backend; currently harbor_job"),
     "tasks.catalog": ("path", "Existing JSON/JSONL Harbor task lock; resolved on the controller"),
+    "tasks.ids": ("array", "Distinct task IDs selected in catalog order; omit to select all"),
     "harness.name": ("string", "Registered agent harness; currently claude_code"),
     "harness.profile": ("path", "Pinned harness profile JSON on the controller"),
     "harbor.python": ("path", "Runner interpreter on the local runner or SSH worker"),

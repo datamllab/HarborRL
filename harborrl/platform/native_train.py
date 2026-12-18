@@ -7,6 +7,7 @@ routes through the manager-side controller instead of a local child process.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -24,6 +25,13 @@ def _run_root(plan):
 
 def doctor(plan):
     """Compatibility entry point for deployment preflight."""
+    if plan['config']['execution']['backend'] != 'text_math' or 'native_tasks' in plan:
+        from harborrl.backends.slime_v032.config import replay_catalog
+
+        try:
+            replay_catalog(plan)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            return [{'service': 'native catalog', 'ok': False, 'detail': str(exc)}]
     from harborrl.platform.preflight import doctor as check
     return check(plan)
 
@@ -86,7 +94,24 @@ def dispatch(plan, *, doctor_only=False):
         return target.wait()
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('plan', type=Path, metavar='PLAN_JSON')
+    parser.add_argument('--materialize-only', type=Path, metavar='DIR',
+                        help='verify native task locks and write inputs offline without probes or training')
+    args = parser.parse_args(argv)
+    try:
+        plan = read_json(args.plan)
+        if args.materialize_only is not None:
+            if plan['config']['execution']['backend'] != 'harbor_job':
+                parser.error('--materialize-only requires a native Harbor plan')
+            catalog, prompts = _materialize(plan, args.materialize_only.resolve())
+            print(json.dumps({'materialized_catalog': str(catalog), 'prompt_data': str(prompts)}))
+            return 0
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        parser.error(str(exc))
+    return dispatch(plan)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python -m harborrl.platform.native_train PLAN_JSON")
-    raise SystemExit(dispatch(read_json(Path(sys.argv[1]))))
+    raise SystemExit(main())

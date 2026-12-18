@@ -127,8 +127,10 @@ def main(argv=None):
         conflicts = [message for _, message in schema.training_conflicts(config, deployment)]
         if conflicts:
             parser.error("; ".join(conflicts))
+        from harborrl.tasks.plan import bind_deployment
+
         plan = launch_plan(config)
-        plan["deployment"] = schema.summary(deployment, deployment_source)
+        bind_deployment(plan, schema.summary(deployment, deployment_source))
     except (TypeError, ValueError, OSError, AttributeError, KeyError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     if args.dry_run:

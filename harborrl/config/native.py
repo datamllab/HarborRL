@@ -11,11 +11,12 @@ from harborrl.consistency.config import validate as validate_consistency
 from harborrl.profiling.config import DEFAULTS as PROFILING_DEFAULTS
 from harborrl.profiling.config import override as override_profiling
 from harborrl.profiling.config import validate as validate_profiling
+from harborrl.tasks.locks import validate_task_ids
 
 FIELDS = {
     'profiling': set(PROFILING_DEFAULTS),
     'consistency': set(CONSISTENCY_DEFAULTS),
-    'execution': {'backend'}, 'tasks': {'catalog'}, 'harness': {'name', 'profile'},
+    'execution': {'backend'}, 'tasks': {'catalog', 'ids'}, 'harness': {'name', 'profile'},
     'harbor': {'python', 'version', 'workers', 'runner_transport', 'environment'},
     'gateway': {'host', 'port', 'advertised_url', 'tokenizer_digest', 'template_digest', 'audited_raw_logprobs'},
     'model': {'checkpoint', 'reference', 'args_file'},
@@ -26,7 +27,7 @@ FIELDS = {
     'deployment': {'layout', 'num_gpus', 'actor_gpus', 'rollout_gpus', 'actor_tensor_parallel_size', 'rollout_gpus_per_engine'},
     'output': {'root'},
 }
-OPTIONAL = {'sampling': {'dynamic_sampling_max_extra_groups'},
+OPTIONAL = {'tasks': {'ids'}, 'sampling': {'dynamic_sampling_max_extra_groups'},
             'profiling': set(PROFILING_DEFAULTS), 'harbor': {'runner_transport', 'environment'},
             'training': {'seed', 'export_hf', 'resume', 'max_tokens_per_gpu', 'max_ckpt_keep'}}
 
@@ -34,7 +35,11 @@ OPTIONAL = {'sampling': {'dynamic_sampling_max_extra_groups'},
 class SelectedConfig(dict):
     def __init__(self, config, task_ids):
         super().__init__(config)
-        self.task_ids = tuple(task_ids)
+        self['tasks'] = {**config['tasks'], 'ids': list(validate_task_ids(task_ids))}
+
+    @property
+    def task_ids(self):
+        return tuple(self['tasks']['ids'])
 
 
 def load_config(path, overrides=None, task_ids=None):
@@ -70,10 +75,6 @@ def load_config(path, overrides=None, task_ids=None):
     validate_files(config)
     if task_ids is None:
         return config
-    if (not isinstance(task_ids, (list, tuple)) or not task_ids
-            or any(not isinstance(task_id, str) or not task_id.strip()
-                   for task_id in task_ids)):
-        raise ValueError('task selectors must be nonempty strings')
     return SelectedConfig(config, task_ids)
 
 
@@ -96,6 +97,8 @@ def validate(config, path):
         actual = set(config[section]) if isinstance(config[section], dict) else set()
         if not isinstance(config[section], dict) or not fields - OPTIONAL.get(section, set()) <= actual <= fields:
             raise ValueError(f'{section} requires exactly {sorted(fields)}')
+    if 'ids' in config['tasks']:
+        config['tasks']['ids'] = list(validate_task_ids(config['tasks']['ids']))
     for section, key in [('tasks','catalog'), ('harness','profile'), ('harbor','python'),
                          ('model','checkpoint'), ('model','reference'), ('output','root'),
                          ('training','resume')]:
@@ -186,18 +189,22 @@ def validate(config, path):
     return config
 
 
-def validate_files(config):
-    """Check harness profile files separately from pure schema validation."""
+def load_profile(config):
+    """Read and validate the same profile used to identify the plan."""
     from harborrl.math_registry import select_math
     from harborrl.trajectories.native import read_json
     harness = select_math(config).harness
     try:
-        harness.adapter.validate_profile(
-            read_json(config['harness']['profile']),
-            config['gateway']['advertised_url'],
-        )
+        profile = read_json(config['harness']['profile'])
+        harness.adapter.validate_profile(profile, config['gateway']['advertised_url'])
     except (TypeError, ValueError, KeyError) as exc:
         raise ValueError(f'harness.profile: {exc}') from exc
+    return profile
+
+
+def validate_files(config):
+    """Check harness profile files separately from pure schema validation."""
+    load_profile(config)
     return config
 
 

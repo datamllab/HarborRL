@@ -41,22 +41,35 @@ def run_environment(plan, root, catalog_path, prompt_path):
     }
 
 
-@profiled("startup.materialize")
 def _materialize(plan, root):
-    if plan['config']['execution']['backend'] == 'text_math':
+    entries = None
+    if plan['config']['execution']['backend'] != 'text_math':
+        from harborrl.backends.slime_v032.config import replay_catalog
+
+        entries = replay_catalog(plan)
+        output = root.resolve()
+        if any(output.is_relative_to(entry['path']) for entry in entries):
+            raise ValueError('run output cannot be inside a locked task')
+    return _write_inputs(plan, root, entries)
+
+
+@profiled("startup.materialize")
+def _write_inputs(plan, root, entries):
+    if entries is None:
         from harborrl.math.config import materialize
         return materialize(plan, root)
     from harborrl.math_registry import select_math
 
     config = plan["config"]
-    entries = select_math(config).task.adapter.catalog(config)
     normalized = root / "config"
     normalized.mkdir(parents=True)
     catalog_path = normalized / "native_catalog.json"
     publish(catalog_path, entries)
     prompt_path = normalized / "native_tasks.jsonl"
     rows = select_math(config).task.adapter.prompt_rows(entries)
-    prompt_path.write_text("".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows))
+    with prompt_path.open("x", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
     return catalog_path, prompt_path
 
 
@@ -100,6 +113,7 @@ def effective_config(plan, environment, child_env, source, checks):
     config = plan["config"]
     return {
         "schema_version": "harborrl-effective-config-v1",
+        **({"native_tasks": plan["native_tasks"]} if "native_tasks" in plan else {}),
         "components": {
             "model_preset": config["model"]["args_file"],
             "algorithm": plan["math"]["algorithm"]["id"],

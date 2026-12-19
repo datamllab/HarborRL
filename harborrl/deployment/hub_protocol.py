@@ -4,6 +4,11 @@ import math
 # Leave headroom for the existing 30 second worker HTTP timeout.
 MAX_WAIT_S = 20
 MAX_BATCH_SIZE = 64
+ROLLOUT_CANCELLED = 'rollout cancelled by Hub'
+
+
+class RolloutCancelled(Exception):
+    """The worker observed a Hub cancellation and finished unwinding the attempt."""
 
 
 def wait_seconds(value):

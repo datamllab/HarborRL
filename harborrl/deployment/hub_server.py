@@ -625,6 +625,22 @@ class HubManager:
         task.report_digest = signature
         task.completed_at = record['reported_at']
 
+    def watch_rollout_task(self, task_ids: list, worker_id: str, *, wait_s=0, token: str) -> dict:
+        """Return only the original worker's lease state, never the request or result."""
+        self._authenticate(token)
+        if (not isinstance(worker_id, str) or not worker_id.strip() or not isinstance(task_ids, list)
+                or len(task_ids) != 1 or not isinstance(task_ids[0], str)):
+            raise HubError(400, 'invalid_request', 'expected one task ID and a worker ID')
+        with self._changed:
+            task = self.rollout_tasks.get(task_ids[0])
+            if task is None or task.worker_id != worker_id:
+                raise HubError(404, 'not_found', 'unknown or mismatched task')
+            # A recovered assignment can still be cancelled. Unknown alone is
+            # neither a cancellation nor permission to execute the task again.
+            self._wait(self._changed, lambda: task.status == 'cancelled' or bool(task.report_digest), wait_s)
+            state = {'status': task.status, 'report_digest': task.report_digest or None}
+            return {'worker_id': task.worker_id, 'tasks': {task.task_id: state}}
+
     def rollout_task_status(self, task_ids: list, *, wait_s=0) -> dict:
         """Wait for any requested terminal state, then snapshot the whole batch."""
         if not isinstance(task_ids, (list, tuple, set)) or not all(isinstance(k, str) for k in task_ids):
@@ -647,7 +663,9 @@ class HubManager:
                 if task.worker_id is not None:
                     state['report_digest'] = task.report_digest or None
                 if task.status in ('unknown', 'cancelled') and task.worker_id is not None:
-                    state.update(worker_id=task.worker_id, cleanup_required=True)
+                    # A durable report proves a worker response, not external cleanup.
+                    state.update(worker_id=task.worker_id, worker_reported=bool(task.report_digest),
+                                 cleanup_required=True, external_cleanup='unknown')
                 statuses[key] = state
         response = {'tasks': deepcopy(statuses)}
         if waited:
@@ -782,7 +800,13 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
 
                 elif path == "/hub/rollout_tasks/status":
                     body = self._read_json_body()
-                    result = hub_manager.rollout_task_status(body.get('task_ids', []), wait_s=body.get('wait_s', 0))
+                    if not isinstance(body, dict):
+                        raise HubError(400, 'invalid_request', 'expected a status request')
+                    if 'worker_id' in body:
+                        result = hub_manager.watch_rollout_task(body.get('task_ids'), body['worker_id'],
+                                                                wait_s=body.get('wait_s', 0), token=token)
+                    else:
+                        result = hub_manager.rollout_task_status(body.get('task_ids', []), wait_s=body.get('wait_s', 0))
                     return self.reply(200, result)
 
                 elif path == '/hub/rollout_tasks/batch':

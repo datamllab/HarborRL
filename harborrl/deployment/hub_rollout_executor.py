@@ -24,6 +24,7 @@ import threading
 from contextlib import nullcontext
 from pathlib import Path
 
+from harborrl.deployment.hub_protocol import RolloutCancelled
 from harborrl.gateway.server import Gateway, make_server
 from harborrl.gateway.trace import TraceRegistry
 from harborrl.profiling import Span, scope
@@ -92,6 +93,25 @@ class _LimitedBackend:
             return self.backend.generate(converted, identity, response_id)
 
 
+async def _cancellable_attempt(attempt, cancel_event):
+    """Cancel once, then await the coordinator's asynchronous cleanup in full."""
+    import asyncio
+
+    task = asyncio.create_task(attempt)
+    while not task.done():
+        if cancel_event.is_set():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            raise RolloutCancelled
+        # Both thread and process events support is_set(). Never park a
+        # thread in event.wait() after a normally completed attempt.
+        await asyncio.wait((task,), timeout=.1)
+    return task.result()
+
+
 class RolloutExecutor:
     """Run one rollout attempt request against a locally hosted gateway."""
 
@@ -110,14 +130,18 @@ class RolloutExecutor:
         self.tracing = tracing
         self.log = log
 
-    def execute(self, group_request):
+    def execute(self, group_request, *, cancel_event=None):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RolloutCancelled
         profiling = group_request.get('profiling', {})
         with scope(root=profiling.get('root'), settings=profiling.get('settings'), role='hub_worker',
                    rollout_id=group_request.get('rollout_id')):
             with Span('rollout.hub_attempt', first_in_process=_first_in_process()):
-                return self._execute(group_request)
+                if cancel_event is None:
+                    return self._execute(group_request)
+                return self._execute(group_request, cancel_event=cancel_event)
 
-    def _execute(self, group_request):
+    def _execute(self, group_request, *, cancel_event=None):
         """Execute one attempt request; returns a result dict for the hub."""
         stage = Span if writer() is not None else nullcontext
         with stage('rollout.hub.import_asyncio'):
@@ -242,7 +266,7 @@ class RolloutExecutor:
                     or sampling_digest_for(max_output_tokens, group_request.get('stop')),
                 )
 
-            ir = asyncio.run(run_attempt(
+            attempt = run_attempt(
                 identity,
                 task_path=str(self.task_path),
                 profile=self.profile,
@@ -254,7 +278,8 @@ class RolloutExecutor:
                 max_output_tokens=max_output_tokens,
                 sandbox=sandbox,
                 **({'admission': admission} if admission is not None else {}),
-            ))
+            )
+            ir = asyncio.run(attempt if cancel_event is None else _cancellable_attempt(attempt, cancel_event))
             ir_path = attempt_root / 'trajectory.v2.json'
             ir_sha = digest(ir)
             reward = ir.get('evaluation', {}).get('training_reward')

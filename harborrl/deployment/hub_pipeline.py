@@ -17,11 +17,11 @@ import traceback
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import urljoin
 from uuid import uuid4
 
 from .hub_client import (INITIAL_BACKOFF, MAX_BACKOFF, STATUS_REPORT_TIMEOUT, TASK_PULL_TIMEOUT,
-                         HubClientError, RolloutPuller, _http_request, _prewarm_transformers)
+                         RolloutPuller, _prewarm_transformers)
+from .hub_protocol import ROLLOUT_CANCELLED, RolloutCancelled
 
 DRAIN_SECONDS = 5
 CLEANUP_SECONDS = 10
@@ -39,7 +39,9 @@ def _heartbeat(pulse):
     os._exit(1)
 
 
-def _worker(config, channel, pulse, permits, prewarm):
+def _worker(config, channel, pulse, permits, prewarm, cancel_event=None):
+    if config.watch_cancel and cancel_event is None:
+        raise ValueError('cancellation monitoring requires a shared slot event')
     if os.name == 'posix':
         os.setsid()
     else:
@@ -60,7 +62,13 @@ def _worker(config, channel, pulse, permits, prewarm):
             except EOFError:
                 return
             try:
-                result = puller._run_task(task)
+                if cancel_event is None:
+                    result = puller._run_task(task)
+                else:
+                    result = puller._run_task(task, cancel_event=cancel_event)
+            except RolloutCancelled:
+                channel.send((None, ROLLOUT_CANCELLED))
+                continue
             except (Exception, KeyboardInterrupt) as exc:
                 # Keep the location for diagnostics without logging request contents.
                 frame = traceback.extract_tb(exc.__traceback__)[-1]
@@ -86,39 +94,7 @@ def _validate_task(task):
 
 
 def _report(puller, task_id, result, error):
-    outcome = dict(success=error is None, result=result, error=error)
-    try:
-        ack = puller._post_result(task_id, **outcome)
-        if ack.get('task_id') == task_id and ack.get('acknowledged') is True:
-            return
-    except (OSError, ValueError, HubClientError):
-        pass
-    # A lost acknowledgement must not turn a completed attempt into a failure
-    # or append a second journal record. Reconcile before resending.
-    config = puller.config
-    reply = _http_request(urljoin(config.hub_url, '/hub/rollout_tasks/status'),
-                          {'task_ids': [task_id]}, token=config.token,
-                          timeout=STATUS_REPORT_TIMEOUT, method='POST')
-    state = reply['tasks'][task_id]
-    status = state['status']
-    if state.get('report_digest'):
-        from harborrl.trajectories.native import digest
-        envelope = {'success': False, 'error': error} if error else {'success': True, 'result': result}
-        if state['report_digest'] != digest(envelope):
-            raise HubClientError('conflicting rollout report')
-        return
-    if status == ('failed' if error else 'completed'):
-        # Older Hubs do not return a report digest.
-        if error and state.get('error') == error:
-            return
-        if not error and state.get('result') == {'success': True, 'result': result}:
-            return
-    # Only a digest-aware Hub guarantees idempotence if the first POST is still in flight.
-    if status == 'assigned' and 'report_digest' in state:
-        ack = puller._post_result(task_id, **outcome)
-        if ack.get('task_id') == task_id and ack.get('acknowledged') is True:
-            return
-    raise HubClientError('rollout report not acknowledged')
+    puller._report_confirmed(task_id, success=error is None, result=result, error=error)
 
 
 def _group_exited(pgid):
@@ -162,8 +138,12 @@ class _Slot:
         self.pulse = ctx.RawValue('d', time.monotonic())
         self.channel, child = ctx.Pipe()
         # The Hub credential stays in the parent, off the child argv and env.
-        self.process = ctx.Process(target=_worker, name=config.node_id,
-                                   args=(replace(config, token=''), child, self.pulse, permits, prewarm))
+        args = (replace(config, token=''), child, self.pulse, permits, prewarm)
+        # A process event must be shared at spawn, never pickled into a task message.
+        self.cancel_event = ctx.Event() if config.watch_cancel else None
+        if self.cancel_event is not None:
+            args += (self.cancel_event,)
+        self.process = ctx.Process(target=_worker, name=config.node_id, args=args)
         self.thread = None
         self.job = None
         try:
@@ -238,26 +218,34 @@ class RolloutPipeline:
                         continue
                     backoff = INITIAL_BACKOFF
                     puller.current_task = task['task_id']
-                    result, error = None, 'rollout cancelled before execution'
-                    if self.running:
-                        try:
-                            _validate_task(task)
-                            slot.channel.send(task)
-                            result, error = slot.channel.recv()
-                            if not error and result.get('success') is not True:
-                                error = 'runner reported a failed terminal'
-                        except ValueError as exc:
-                            error = str(exc)
-                        except Exception as exc:
-                            error = f'rollout slot failed ({type(exc).__name__})'
-                        if error:
-                            self._fail(slot, error)
                     try:
-                        _report(puller, task['task_id'], result, error)
+                        with puller._watch_cancel(task['task_id'], slot.cancel_event):
+                            result, error = self._dispatch(slot, task)
+                            _report(puller, task['task_id'], result, error)
                     finally:
                         puller.current_task = None
         except Exception as exc:
             self._fail(slot, f'Hub or slot communication failed ({type(exc).__name__})')
+
+    def _dispatch(self, slot, task):
+        if not self.running:
+            return None, 'rollout cancelled before execution'
+        result = None
+        try:
+            _validate_task(task)
+            slot.channel.send(task)
+            result, error = slot.channel.recv()
+            if not error and result.get('success') is not True:
+                error = 'runner reported a failed terminal'
+        except ValueError as exc:
+            error = str(exc)
+        except Exception as exc:
+            error = f'rollout slot failed ({type(exc).__name__})'
+        # A cooperative cancellation leaves the slot healthy and independent.
+        if error and not (error == ROLLOUT_CANCELLED and slot.cancel_event is not None
+                          and slot.cancel_event.is_set()):
+            self._fail(slot, error)
+        return result, error
 
     def start(self):
         ctx = mp.get_context('spawn')

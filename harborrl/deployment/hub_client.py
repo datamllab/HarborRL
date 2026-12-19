@@ -10,6 +10,7 @@ harborrl/deployment/hub_server.py exactly:
     GET  /pull/rollout_task    header X-Worker-ID   -> 200 {task_id, run_id, group_id, request} | 204
     POST /report/gpu_status    {gpu_id, task_id, status: {success, result|error}}
     POST /report/rollout_result {worker_id, task_id, result}
+    POST /hub/rollout_tasks/status {worker_id, task_ids: [task_id], wait_s} -> lease state
 
 Authentication is a single header: X-Api-Key (never combined with Authorization).
 """
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
@@ -29,7 +31,7 @@ from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-from harborrl.deployment.hub_protocol import MAX_WAIT_S, wait_seconds
+from harborrl.deployment.hub_protocol import MAX_WAIT_S, ROLLOUT_CANCELLED, RolloutCancelled, wait_seconds
 
 # Exponential backoff parameters
 INITIAL_BACKOFF = 1.0
@@ -40,6 +42,7 @@ POLL_INTERVAL = 5.0
 # Timeout settings
 TASK_PULL_TIMEOUT = 30
 STATUS_REPORT_TIMEOUT = 15
+CANCEL_WAIT_S = 10
 
 
 @dataclass
@@ -60,6 +63,7 @@ class PullerConfig:
     task_path: str = None
     gateway_host: str = None
     pull_wait_s: float = 0
+    watch_cancel: bool = False
 
     def __post_init__(self):
         self.pull_wait_s = wait_seconds(self.pull_wait_s)
@@ -95,7 +99,7 @@ def _http_request(url, data=None, *, token=None, timeout=30, method=None, header
         error_body = exc.read().decode('utf-8', errors='replace')
         try:
             error_data = json.loads(error_body)
-            message = error_data.get('error', error_body)
+            message = error_data.get('error', error_body) if isinstance(error_data, dict) else error_body
         except json.JSONDecodeError:
             message = error_body
         raise HubClientError(f"HTTP {exc.code}: {message}") from exc
@@ -339,34 +343,140 @@ class RolloutPuller(BasePuller):
         self.last_pull_waited = bool(wait_s and time.monotonic() - started >= max(wait_s, .05))
         return None
 
+    def _lease_status(self, task_id, *, wait_s=0):
+        body = {'task_ids': [task_id]}
+        if self.config.watch_cancel:
+            body['worker_id'] = self.config.node_id
+        if wait_s:
+            body['wait_s'] = wait_s
+        reply = _http_request(urljoin(self.config.hub_url, '/hub/rollout_tasks/status'), body,
+                              token=self.config.token, timeout=wait_s + 2 if wait_s else STATUS_REPORT_TIMEOUT,
+                              method='POST')
+        if not isinstance(reply, dict) or not isinstance(reply.get('tasks'), dict):
+            return {}
+        # Legacy batch responses do not confirm a worker binding. They can
+        # still reconcile an ordinary report but must never cancel an attempt.
+        owner = self.config.node_id
+        if (wait_s or 'worker_id' in reply) and reply.get('worker_id') != owner:
+            return {}
+        state = reply['tasks'].get(task_id)
+        if not isinstance(state, dict) or state.get('worker_id', owner) != owner:
+            return {}
+        return state
+
+    def _wait_for_cancel(self, task_id, cancel_event, done):
+        """Only a matched, unreported cancellation can interrupt this attempt."""
+        backoff = INITIAL_BACKOFF
+        while not done.is_set():
+            started = time.monotonic()
+            try:
+                state = self._lease_status(task_id, wait_s=CANCEL_WAIT_S)
+            except (HubClientError, OSError, ValueError) as exc:
+                if getattr(exc.__cause__, 'code', None) in (400, 401, 403, 404, 405):
+                    return
+                done.wait(backoff)
+                backoff = min(MAX_BACKOFF, backoff * BACKOFF_MULTIPLIER)
+                continue
+            if state.get('report_digest', '') is not None:
+                return
+            if state.get('status') == 'cancelled' and not done.is_set():
+                cancel_event.set()
+                return
+            if state.get('status') not in ('assigned', 'unknown'):
+                return
+            # A saturated or stopping Hub can return before the wait expires.
+            backoff = INITIAL_BACKOFF
+            done.wait(max(0, CANCEL_WAIT_S - (time.monotonic() - started)))
+
+    @contextmanager
+    def _watch_cancel(self, task_id, cancel_event=None):
+        if not self.config.watch_cancel:
+            yield None
+            return
+        if cancel_event is None:
+            cancel_event = threading.Event()
+        else:
+            # Only the supervisor resets a slot, before dispatch and after
+            # joining the preceding lease's watcher. The child must never clear it.
+            cancel_event.clear()
+        done = threading.Event()
+        watcher = threading.Thread(target=self._wait_for_cancel, args=(task_id, cancel_event, done),
+                                   name=f'hub-cancel-{task_id}')
+        watcher.start()
+        try:
+            yield cancel_event
+        finally:
+            # Reporting inside this scope wakes the Hub's outstanding wait.
+            done.set()
+            watcher.join()
+
+    @staticmethod
+    def _outcome(success, result, error):
+        if success:
+            return {'success': True, 'result': result}
+        return {'success': False, 'error': error or 'unknown error'}
+
     def _post_result(self, task_id, *, success, result=None, error=None):
         """POST /report/rollout_result. Supervised slots require an acknowledgement."""
-        payload_result = {'success': bool(success)}
-        if success:
-            payload_result['result'] = result
-        else:
-            payload_result['error'] = error or 'unknown error'
         url = urljoin(self.config.hub_url, '/report/rollout_result')
         payload = {
             'worker_id': self.config.node_id,
             'task_id': task_id,
-            'result': payload_result,
+            'result': self._outcome(success, result, error),
         }
         return _http_request(url, payload, token=self.config.token,
                              timeout=STATUS_REPORT_TIMEOUT, method='POST')
 
+    def _report_confirmed(self, task_id, *, success, result=None, error=None):
+        """Reconcile a lost acknowledgement before retrying an idempotent report."""
+        def post():
+            ack = self._post_result(task_id, success=success, result=result, error=error)
+            return isinstance(ack, dict) and ack.get('task_id') == task_id and ack.get('acknowledged') is True
+
+        try:
+            if post():
+                return
+        except (OSError, ValueError, HubClientError):
+            pass
+        state = self._lease_status(task_id)
+        status = state.get('status')
+        envelope = self._outcome(success, result, error)
+        if state.get('report_digest'):
+            from harborrl.trajectories.native import digest
+            if status not in ('completed', 'failed', 'cancelled') or state['report_digest'] != digest(envelope):
+                raise HubClientError('conflicting rollout report')
+            return
+        if status == ('completed' if success else 'failed'):
+            if (success and state.get('result') == envelope) or (not success and state.get('error') == error):
+                return
+        # Only a digest-aware Hub guarantees idempotence while a POST is in flight.
+        retry = status == 'assigned' or (self.config.watch_cancel and status == 'cancelled')
+        if retry and state.get('report_digest', '') is None and post():
+            return
+        raise HubClientError('rollout report not acknowledged')
+
     def _report(self, task_id, **outcome):
         try:
-            self._post_result(task_id, **outcome)
+            if self.config.watch_cancel:
+                self._report_confirmed(task_id, **outcome)
+            else:
+                self._post_result(task_id, **outcome)
         except (OSError, ValueError, HubClientError) as exc:
+            if self.config.watch_cancel:
+                self.running = False
             print(f"[ROLLOUT] Result report failed: {exc}", flush=True)
 
-    def _run_task(self, task):
+    def _run_task(self, task, *, cancel_event=None):
         """The same attempt path runs locally or inside a supervised slot."""
         from harborrl.deployment.hub_rollout_executor import RolloutExecutor
 
         task_id = task['task_id']
         group_request = dict(task.get('request') or {})
+        if cancel_event is not None:
+            if cancel_event.is_set():
+                raise RolloutCancelled
+            if group_request.get('task_id', task_id) != task_id:
+                raise TaskExecutionError('conflicting rollout task_id')
         group_request.setdefault('task_id', task_id)
         group_request.setdefault('run_id', task.get('run_id'))
         group_request.setdefault('group_id', task.get('group_id'))
@@ -393,6 +503,8 @@ class RolloutPuller(BasePuller):
             gateway_host=self.config.gateway_host,
             inference_permits=self.inference_permits,
             log=lambda m: print(m, flush=True))
+        if cancel_event is not None:
+            return executor.execute(group_request, cancel_event=cancel_event)
         return executor.execute(group_request)
 
     def _execute_task(self, task):
@@ -401,15 +513,22 @@ class RolloutPuller(BasePuller):
             self.current_task = task_id
 
         try:
-            result = self._run_task(task)
-
-            self._report(task_id, success=bool(result.get('success')),
-                         result=result,
-                         error=None if result.get('success') else 'runner reported a failed terminal')
-        except Exception as exc:  # noqa: BLE001 - report every failure to the hub
-            print(f"[ROLLOUT] Task execution error: {exc}", flush=True)
-            self._report(task_id, success=False, error=str(exc))
-            raise TaskExecutionError(f"Rollout task failed: {exc}") from exc
+            with self._watch_cancel(task_id) as cancel_event:
+                try:
+                    if cancel_event is None:
+                        result = self._run_task(task)
+                    else:
+                        result = self._run_task(task, cancel_event=cancel_event)
+                    success = bool(result.get('success'))
+                except RolloutCancelled:
+                    self._report(task_id, success=False, error=ROLLOUT_CANCELLED)
+                except Exception as exc:  # noqa: BLE001 - report every failure to the hub
+                    print(f"[ROLLOUT] Task execution error: {exc}", flush=True)
+                    self._report(task_id, success=False, error=str(exc))
+                    raise TaskExecutionError(f"Rollout task failed: {exc}") from exc
+                else:
+                    self._report(task_id, success=success, result=result,
+                                 error=None if success else 'runner reported a failed terminal')
         finally:
             with self.task_lock:
                 self.current_task = None
@@ -449,6 +568,8 @@ def main():
 
     parser.add_argument('--pull-wait-s', type=wait_seconds, default=0,
                         help=f'Rollout long poll in seconds (default: 0, capped at {MAX_WAIT_S})')
+    parser.add_argument('--watch-cancel', action='store_true',
+                        help='Watch for Hub cancellation of the current rollout and interrupt its attempt')
     parser.add_argument('--rollout-slots', type=int, choices=(1, 2, 4, 8),
                         help='Independent rollout processes per worker (default: 1)')
     parser.add_argument('--max-inflight-inference', type=int,
@@ -456,6 +577,8 @@ def main():
     args = parser.parse_args()
     if args.pull_wait_s and args.node_type != 'rollout':
         parser.error('--pull-wait-s requires --node-type rollout')
+    if args.watch_cancel and (args.node_type != 'rollout' or not args.profile):
+        parser.error('--watch-cancel requires --node-type rollout and --profile')
     if args.rollout_slots is not None or args.max_inflight_inference is not None:
         if args.node_type != 'rollout' or not args.profile:
             parser.error('pipeline options require --node-type rollout and --profile')
@@ -488,6 +611,7 @@ def main():
         task_path=args.task_path,
         gateway_host=args.gateway_host,
         pull_wait_s=args.pull_wait_s,
+        watch_cancel=args.watch_cancel,
     )
 
     if args.node_type == 'gpu':

@@ -52,7 +52,9 @@ harborrl bundle verify "$work/bundle" --allow-synthetic
 
 `hub inspect` reads local tasks without contacting a Hub. `NEEDS_PROBE` means static checks passed. Only eligible tasks from this inspection can enter the new `.json` array or `.jsonl` file. Repeat `--task ID` for a subset or omit it for all eligible tasks. Use a pinned source revision. `--reward-profile FILE` binds one JSON profile to the selection, for example `{"key":"accuracy","scale":2,"offset":-1,"raw_range":[0,1]}`. Use a key the verifier actually supplies.
 
-Each lock contains a unique `id`, `revision`, catalog-relative `path`, `task_digest` and `reward_profile`. Replay checks every record, opens only the exact ID's tree and rejects content drift. Keep the catalog and task local and free of links. You may also pass a task directory directly, using the default reward profile. `--replay` is mandatory. This two-turn orders lookup reads `instruction.md` and a bounded `table.json` with a string `target`. It never runs task scripts or a Harbor job.
+Each lock records a unique `id`, `revision`, catalog-relative `path`, `task_digest` and `reward_profile`. The digest covers each file's path relative to the task root, permission bits and contents. When moving to another site, preserve the layout and permissions. If paths, modes or contents change, review the copy and rerun `hub inspect --write-catalog` there with a fresh output name. Never disable verification.
+
+Replay validates every record and opens only the exact ID's tree. Keep tasks and catalogs local and free of links. A direct task directory uses the default reward profile. `--replay` is mandatory. The two-turn orders lookup reads `instruction.md` and a bounded `table.json` with a string `target`. It never runs task scripts or a Harbor job.
 
 Keep the same command and change `--site`, `--to` and the new `--output` directory. `--site` also accepts a YAML file containing only `mode: local` or `mode: hub`.
 
@@ -75,6 +77,30 @@ python -m harborrl.platform.native_train "$work/plan.json" --materialize-only "$
 
 `--materialize-only` rechecks the frozen native plan and writes `config/native_catalog.json` and `config/native_tasks.jsonl` under the new directory. Keep the original files in place. If the task or configuration changes, review it and generate a new lock and plan. No live probes or training run here.
 
+### Install a trusted lock producer
+
+Review the [standalone provider package](../examples/native/provider_package) first. Installation and explicitly running the producer can execute code. After approval, use an activated, isolated environment with the core package already installed. From the checkout, run these commands in order.
+
+```bash
+uv pip install --no-deps ./examples/native/provider_package
+harborrl options providers --json
+python - <<'PY'
+from harborrl.tasks.external_providers import resolve_provider
+print(resolve_provider('orders', 1))
+PY
+```
+
+The CLI, Web console and `resolve_provider` read installed declarations without importing or running the provider. `declared` implies neither verification nor training support. Protocol `harborrl.task_providers.v1` names the provider by its entry point ID and targets `module:main`. Resolution requires v1 and rejects duplicate IDs within that version or names reserved by built-in tasks. Remove conflicting packages or rename the entry before continuing.
+
+```bash
+orders="$(mktemp -d)" || exit 1
+cp -R examples/native/tasks/orders "$orders/orders"
+harborrl-orders --tasks-dir "$orders/orders" --revision v1 --output "$orders/lock.jsonl"
+harborrl run orders --catalog "$orders/lock.jsonl" --replay --output "$orders/bundle"
+```
+
+`python -m harborrl_orders_provider` accepts the same arguments as `harborrl-orders`. It locks the entire collection with default rewards, using unique task directory names as IDs. Every task must pass static inspection. The core can reuse the `.json` or `.jsonl` lock after uninstalling the provider as long as the original tasks remain unchanged at the recorded paths.
+
 ### Extend and read from another program
 
 Copy the [standalone adapter](../examples/native/orders_adapter.py) to any directory. It accepts an optional `--input` JSON record such as `{"schema":"orders/v1","order_id":"parcel-7","revision":"v1","status":"packed"}`. Without input it uses a built-in record. Trusted Python maps it to a static task, calls `harborrl.tasks.write_catalog` and replays the chosen ID.
@@ -85,16 +111,18 @@ cp examples/native/orders_adapter.py "$ext/"
 (cd "$ext" && python orders_adapter.py --output delivery)
 python - "$ext/delivery/bundle" <<'PY'
 import sys
-from harborrl.export.bundle import read_bundle, acknowledge_bundle
+from harborrl.export.bundle import read_bundle, verify_receipt
 from harborrl.export.validate import validate_batch
 batch, groups = read_bundle(sys.argv[1], allow_synthetic=True)
 validate_batch(batch)
 print(batch.schema_version, len(groups))
-print(acknowledge_bundle(sys.argv[1], consumer="orders-reader", allow_synthetic=True))
+print(verify_receipt(sys.argv[1], consumer="orders-reader", allow_synthetic=True))
 PY
 ```
 
-`read_bundle` checks the commit, manifest and shards, then reconstructs a `TrainingBatch` and grouped Native IR v2. Repeating `harborrl bundle ack "$ext/delivery/bundle" --consumer orders-reader --allow-synthetic` verifies again and returns the same receipt. `received` confirms delivery only (`training_committed: false`). For real evidence omit synthetic opt-ins. Pass exactly one trusted `collector(locked_task)` or `ir_groups` to `harborrl.portable.collect` or `run` instead of replay. Both sources must supply nested lists of complete IR matching the task and reward digests. Collectors run in the caller and own their timeouts.
+`read_bundle` checks the commit, manifest and shards, then reconstructs a `TrainingBatch` and grouped Native IR v2. `verify_receipt` rechecks the bundle and compares the adapter's existing receipt byte for byte without writing. A missing or changed receipt fails verification. To record delivery, use `acknowledge_bundle` or `harborrl bundle ack "$ext/delivery/bundle" --consumer orders-reader --allow-synthetic`. Repeating the acknowledgement returns the same receipt. `received` confirms delivery only (`training_committed: false`).
+
+For real evidence omit synthetic opt-ins. Pass exactly one trusted `collector(locked_task)` or `ir_groups` to `harborrl.portable.collect` or `run` instead of replay. Both sources must supply nested lists of complete IR matching the task and reward digests. Collectors run in the caller and own their timeouts.
 
 For a separate Messages/Qwen tool check run `bash examples/native/cpu_contract_smoke.sh`. Add `--checkpoint "$LOCAL_QWEN"` for offline inference with trusted tool-capable safetensors, tokenizer, PyTorch and Transformers. `python -m examples.native.export_contract` checks synthetic export separately.
 
@@ -153,15 +181,53 @@ harborrl train "$CONFIG" --deployment "$DEPLOYMENT" --dry-run
 
 Preview resolves the plan without installing backends. `bash scripts/launch_native.sh --config "$CONFIG" --dry-run` also stays offline. The wrapper uses the default deployment lookup and, if given `--backends`, requires an existing `harborrl-backend.env` for preview. Outside preview even `--doctor` on the wrapper can bootstrap missing backends when `--backends` is supplied.
 
-After authorizing live checks, run `harborrl doctor --config "$CONFIG" --deployment "$DEPLOYMENT"` to check the controller, GPU target, workers and control-loop addresses. In service mode advertise reachable non-loopback origins with matching ports. Keep secrets outside YAML. SSH targets use their own checkout and interpreter.
+`harborrl doctor --config "$CONFIG" --deployment "$DEPLOYMENT"` depends on placement. For embedded or service deployments, authorize live checks of the controller, GPU target and workers first. Service mode needs reachable non-loopback origins with matching ports. SSH targets use their own checkout and interpreter.
 
-Report each role as `ready`, `not_ready` or `unknown`, with the command, exit status, evidence, the reason for deferral and the smallest corrective action. `deployment_preflight` requires all static role checks, doctor and the resolved plan. Live gateway and image checks may remain pending. Start actual training only with consent and reserve `training` for evidence from an actual training run.
+**Hub doctor is offline.** It checks the frozen plan, deployment and native locks. It does not probe the manager, serving endpoint or GPU. The assigned GPU worker runs live preflight. Neither `--dry-run` (even with `--submit-hub`) nor `--materialize-only` submits work. Keep pending checks marked `unknown` until verified on the relevant host.
 
 ## Hub training with remote workers
 
-Use a trusted network and authorize service startup and task execution separately. Configure `manager.mode: hub`, `manager.hub_port`, a reachable `manager.hub_url`, `manager.gpu_pool`, `manager.run_token_file`, persistent `storage.run_root` and `rollout.provider: hub_pull`. Start one manager with `python -m harborrl.deployment.hub_server "$DEPLOYMENT"`. Selecting a deployment YAML alone does not submit a job. The manager accepts reviewed plan and deployment objects via `POST /hub/runs`. Workers pull attempts and publish trajectory records. The trainer checks digests, slot identities, readiness and policy versions. Docker is the default. [Sandbox](sandbox-rollout.md) uses the same contract.
+[CPU replay](#portable-tasks) with `--site hub` stays on loopback and produces synthetic evidence. The following modes use real workers on a trusted network. Obtain separate approval to start services, execute tasks and submit training. Each rollout worker needs `HARBORRL_HUB_ATTEMPT_MIRROR` at the same absolute shared path visible to the trainer. Verify gateway access from inside the task environment. Docker is the default. [Sandbox](sandbox-rollout.md) uses the same contract.
 
-For real Hub rollouts, unset `HARBORRL_ROLLOUT_SERVICE_URL` and supply `HARBORRL_HUB_URL` and `HARBORRL_HUB_TOKEN_FILE` to the trainer. For local launches and Ray, export `HARBORRL_HUB_ENV_FILE` pointing to a shared JSON object of these settings and the trainer options below. Process values take precedence. Every worker needs `HARBORRL_HUB_ATTEMPT_MIRROR` at the same absolute shared path visible to the trainer. Map differing task roots on the trainer with `HARBORRL_HUB_TASK_PATH_MAP` (`shared_path=worker_path`, comma-separated). Test gateway reachability from inside the environment.
+### Route only rollouts through the Hub
+
+Keep your existing trainer launch and its `RUN_ID` and `RUN_DIR`. Leave `HARBORRL_ROLLOUT_SERVICE_URL` unset. Supply `HARBORRL_HUB_URL`, `HARBORRL_HUB_TOKEN_FILE`, `HARBORRL_HUB_SERVING_ENDPOINT` (the trainer's serving pool), `HARBORRL_HUB_HF_CKPT` (worker-readable), `HARBORRL_HUB_TOKENIZER_DIGEST` and `HARBORRL_HUB_TEMPLATE_DIGEST`. For local launches and Ray, export `HARBORRL_HUB_ENV_FILE` pointing to a shared JSON object of these settings. Trainer process values take precedence.
+
+Only this mode allows `HARBORRL_HUB_TASK_PATH_MAP` on the trainer (`shared_path=worker_path`, comma-separated). `HARBORRL_HUB_MAX_OUTPUT_TOKENS` and `HARBORRL_HUB_MAX_CONTEXT` default to 8192 and 32768. This sends attempts to workers without submitting the training plan.
+
+### Submit a whole native training plan
+
+Use a trusted manager and clients on the same HarborRL release. Set `CONFIG` and `DEPLOYMENT` to reviewed training and deployment files. Keep the schema 1 deployment sections and check these settings before submission.
+
+- **Training** requires `execution.backend: harbor_job` and `gateway.audited_raw_logprobs: true`. For a local Harbor probe on the GPU node use `harbor.runner_transport: local` and `harbor.workers: []` with a valid `harbor.python`.
+- Set `manager.mode: hub`. Use a reachable non-loopback HTTP(S) origin for `manager.hub_url` with `manager.hub_port` distinct from the control and gateway ports. Supply the same private token via `manager.run_token_file` and each puller's `--token-file` (nonempty printable ASCII, POSIX mode `0600`). Keep its contents out of arguments, YAML and JSON. Use a protected direct connection. Clients do not follow redirects.
+- **Placement** requires `rollout.provider: hub_pull`, `rollout.workers: []`, `gpu_target.transport: http_pull` and `gpu_target.ssh: null`. Omit `gpu_target.provision`, `manager.gateway_shards` and `manager.gateway_hosts`. In `manager.gpu_pool`, match the target's `id`, `transport`, `source_dir`, `train_python`, `expected_gpus` and `environment_file`. Set that member's `pull_url` to `manager.hub_url`.
+- **Storage** requires `storage.mode: shared_fs` with `manager_writable`, `gpu_writable` and `worker_writable` all true. Match persistent `storage.run_root` to `output.root`. Mount the same trusted checkout at `gpu_target.source_dir` on the submitter and GPU node. Keep the deployment, catalog, tasks and profiles at identical absolute paths for all readers. The GPU interpreter must match `gpu_target.train_python`.
+- **Serving** requires an explicit `HARBORRL_HUB_SERVING_ENDPOINT` on the submitter and GPU worker. Use the same reachable, non-loopback HTTP(S) origin as the serving pool, without a path or credentials. Set it in the environment or in the shared JSON object named by `gpu_target.environment_file` (otherwise `HARBORRL_HUB_ENV_FILE`). The managed launcher derives the Hub URL, token path, model, digests and sampling limits from the plan.
+
+Leave `RUN_ID`, `RUN_NAME`, `RUN_DIR` and `HARBORRL_HUB_RUN_ID` to the manager. Remove `HARBORRL_ROLLOUT_SERVICE_URL`, `HARBORRL_HUB_TASK_PATH_MAP` and inline `HARBORRL_HUB_TOKEN` from both the environment and JSON. If set, `HARBORRL_ROLLOUT_MODE` must be `hub`. Conflicting settings, changed locks or a missing submission flag stop a managed launch. There is no implicit local fallback.
+
+After authorization, start one manager with `python -m harborrl.deployment.hub_server "$DEPLOYMENT"`. Start the rollout pullers described below. On the GPU node, set `HUB_URL`, `HUB_TOKEN_FILE` and `GPU_ID` to `manager.hub_url`, `manager.run_token_file` and `gpu_target.id`. Start the puller with the same trusted **`--deployment FILE`**.
+
+```bash
+gpu_work="$(mktemp -d)" || exit 1
+python -m harborrl.deployment.hub_client --node-type gpu --deployment "$DEPLOYMENT" \
+  --hub-url "$HUB_URL" --token-file "$HUB_TOKEN_FILE" --node-id "$GPU_ID" --working-dir "$gpu_work"
+```
+
+On the submitter, run this **once, only after authorizing real training**. `--submit-hub` requires `train` and an explicit Hub `--deployment FILE`. Neither `doctor`, a default deployment file nor an environment variable grants submission permission.
+
+```bash
+harborrl train "$CONFIG" --deployment "$DEPLOYMENT" --submit-hub
+```
+
+The client checks `GET /hub/status` for the expected manager, protocol, token requirement and GPU, then sends one `POST /hub/runs`. `submitted` confirms acceptance only. Save `run_id` and `status_url`. If the acknowledgement is missing or ambiguous, reconcile with the manager before retrying. Never resubmit blindly.
+
+### Execute an assigned GPU job
+
+The GPU puller invokes `--hub-worker` internally. It rechecks the plan and deployment, verifies the active assignment before preflight and again before launch, and runs the trainer locally once under `storage.run_root/training/<run_id>`. It refuses an existing run directory and never submits the plan again. Do not invoke the worker role manually or supply a replacement command or environment in a task.
+
+### Tune rollout traffic
 
 | Optional control | Behavior |
 | --- | --- |
@@ -171,7 +237,9 @@ For real Hub rollouts, unset `HARBORRL_ROLLOUT_SERVICE_URL` and supply `HARBORRL
 
 ### Cancel and recover a managed run
 
-Use the returned run ID and the configured token for `DELETE /hub/runs/{run_id}`. Poll `GET /hub/runs/{run_id}` for `cancelled` and `unconfirmed_tasks`. Cancellation fences new submissions and queued work. It cannot stop remote processes. Assigned GPU capacity stays busy until the owner reports. Late reports cannot turn cancelled work into success. Reconcile worker processes, containers and `cleanup_required` tasks on their hosts before reusing resources.
+Use the manager's `run_id` and authenticate with `X-Api-Key` from the configured token file. Query `GET /hub/runs/{run_id}`. After approval, cancel with `DELETE /hub/runs/{run_id}` and check `cancelled` and `unconfirmed_tasks` again. Cancellation blocks new submissions and queued work. Claimed GPUs stay busy until their owners report. Late reports cannot turn cancellation into success.
+
+For cooperative interruption of active attempts, add `--watch-cancel` to a `--node-type rollout` puller with `--profile`. It defaults to off and supports one or multiple slots. Only a matching, unreported cancellation signals the attempt. This gives no guarantee of killing remote processes. Even after reporting, verify processes, containers, external cleanup and any `cleanup_required` tasks on their hosts before reusing resources.
 
 Keep **one manager per run root**. Preserve `hub-events.jsonl` and `hub-rollout-reports.jsonl` together. Restarting with the same root restores identities, cancellations and recorded outcomes. Unfinished work becomes `unknown` and is never automatically requeued. Check original task IDs via `POST /hub/rollout_tasks/status` with `{"task_ids":["..."]}`. Reconcile pending reports with the original owners. Stop on damaged journals, retain the evidence and use a fresh run after cleanup.
 
@@ -181,7 +249,7 @@ To overlap the first Transformers import with trainer model startup, start each 
 
 Training remains strictly synchronous. A complete rollout batch precedes the update. `deployment.layout: split` separates GPU allocations. Multiple worker slots overlap inference, tools and verification under one weight version. Neither setting enables training concurrently with generation for another version.
 
-On the trainer, supply `RUN_ID`, `RUN_DIR`, `HARBORRL_HUB_SERVING_ENDPOINT` (the same pool as the trainer's router) and `HARBORRL_HUB_HF_CKPT` (readable by workers). Point `HARBORRL_HUB_TOKENIZER_DIGEST` and `HARBORRL_HUB_TEMPLATE_DIGEST` at the corresponding digest values. Set `HARBORRL_HUB_MAX_OUTPUT_TOKENS` and `HARBORRL_HUB_MAX_CONTEXT` to the intended gateway limits (defaults 8192 and 32768). Hub sampling uses temperature and top-p 1, top-k -1 and the request's stop list. The gateway output limit determines the sampling digest even if Slime's response limit differs.
+The trainer checks digests, slot identities, readiness and policy versions. Hub sampling uses temperature and top-p 1, top-k -1 and the request's stop list. The gateway output limit determines the sampling digest even if Slime's response limit differs.
 
 For a multi-slot Sandbox worker, set `harbor.environment.runtime: sandbox` and `harbor.environment.config` in the training YAML. Use the same trusted Sandbox configuration on every worker. The example below resolves it to JSON before launching the puller. Use absolute deployment paths, including the restricted credential file path. Keep credential contents outside the JSON.
 
@@ -196,7 +264,7 @@ python -m harborrl.deployment.hub_client --node-type rollout \
   --hub-url "$HUB_URL" --token-file "$HUB_TOKEN_FILE" --node-id "$WORKER_ID" \
   --profile "$PROFILE_JSON" --runner-python "$RUNNER_PYTHON" \
   --gateway-host "$WORKER_HOST" --working-dir "$LOCAL_WORK" --log-dir "$LOCAL_LOGS" \
-  --rollout-slots 4 --max-inflight-inference 2 --prewarm-transformers
+  --rollout-slots 4 --max-inflight-inference 2 --prewarm-transformers --watch-cancel
 ```
 
 Use a unique worker ID per launcher. `--gateway-host` is the host reachable from the sandbox on the worker's dynamically bound ports. Each slot gets its own process, working directory and log. The parent pulls one attempt per ready slot and refills it after reporting the result, without waiting for sibling slots. A lost acknowledgement triggers a status check before any resend.
@@ -228,7 +296,7 @@ The GPU target runs one Slime job. RolloutService passes paths and digests over 
 
 ## Commit and resume checkpoints
 
-Point `training.resume` at the previous **checkpoint root** containing `latest_checkpointed_iteration.txt` and `iter_<step>` directories. The native launcher saves under `$CKPT_ROOT/$RUN_ID`. Use a fresh output root for the next run. `training.max_ckpt_keep` defaults to 2.
+For ordinary **unbound** saves, point `training.resume` at the previous checkpoint root containing `latest_checkpointed_iteration.txt` and `iter_<step>` directories. The native launcher saves under `$CKPT_ROOT/$RUN_ID`. Use a fresh run directory for the next job. `training.max_ckpt_keep` defaults to 2.
 
 A trusted writer must record the complete planned file set and each file's actual byte count and SHA-256 as it writes. Include `.metadata`, `common.pt`, `metadata.json` (backend `torch_dist`) and every top-level `.distcp` shard. The JSON below shows the shape for one shard. Replace every example size and digest with writer records. `step` is a nonnegative integer, `bytes` is positive and each digest has 64 lowercase hex characters. Never infer completeness by scanning the saved directory.
 
@@ -244,7 +312,7 @@ A trusted writer must record the complete planned file set and each file's actua
 }
 ```
 
-After all ranks finish, **before updating the tracker**, have the writer pass its manifest file to the guard once. Advance the tracker only on success.
+For either kind of save, commit **after all ranks finish and before updating the tracker**. Advance the tracker only on success. For an unbound checkpoint, have the writer submit its manifest once.
 
 ```bash
 python -m harborrl.platform.checkpoint_guard commit \
@@ -254,6 +322,35 @@ python -m harborrl.platform.checkpoint_guard commit \
 Python writers can instead call `harborrl.platform.checkpoint_guard.commit_checkpoint(root, step, expected_files=manifest["files"])`. Restrict writes to `.harborrl-commits` to the trusted writer. Its manifest and marker detect corruption but cannot authenticate the writer. An unmodified Slime writer does **not** produce this proof automatically.
 
 Legacy saves may appear in `complete_checkpoints(root)` with `verified=False`. They are protected from automatic deletion and cannot authorize resume. A missing or invalid proof for the tracked latest save blocks pruning and guarded resume, with no fallback to an older step. Check `retention.jsonl` for `retention_blocked`. Use original trusted writer records to commit an uncommitted save, or create a new verified save. Preserve legacy files until separately reviewed.
+
+### Bind a checkpoint to consumed data
+
+For a bound save, use only the Python API below. Pass the directories of the indexed dataset and a real, acknowledged bundle. Synthetic replay is rejected. A delivery receipt cannot prove that training consumed a batch.
+
+At save and restore, obtain all nine `BackendCommit` fields independently from the trusted training backend's durable record. They are `step`, `trainer_id`, `commit_id`, `consumption_id`, `status` (must be `committed`), `bundle_id`, `consumer`, `dataset_digest` and `cursor`. The backend's canonical next-row cursor (`DATASET_DIGEST:OFFSET`) must exactly match `reader.cursor` at the checkpoint boundary. Never fill missing fields from a receipt, a checkpoint or a reader after the fact.
+
+```python
+from harborrl.platform.checkpoint_binding import BackendCommit
+from harborrl.platform.checkpoint_guard import commit_checkpoint, restore_checkpoint
+
+
+def save_bound(root, manifest, dataset, reader, bundle, backend_record):
+    return commit_checkpoint(
+        root, manifest["step"], expected_files=manifest["files"],
+        dataset=dataset, cursor=reader.cursor, bundle=bundle,
+        backend_commit=BackendCommit(**backend_record),
+    )
+
+
+def resume_bound(root, dataset, bundle, backend_record):
+    return restore_checkpoint(
+        root, dataset=dataset, bundle=bundle, backend_commit=BackendCommit(**backend_record),
+    )
+```
+
+Pass the writer's manifest and the `ShardReader` at the next unconsumed row to `save_bound`. Both calls verify the checkpoint files, bundle, existing receipt and backend record. They stream **all rows in order**, including skipped shards, even when the cursor is at the end.
+
+`restore_checkpoint` checks the tracked step read-only and returns a dictionary with `step`, `path` and a positioned `reader`. The backend must load the weights itself. Ordinary `training.resume` and `--resume-root` cannot restore a bound checkpoint. The `commit` CLI cannot publish bindings, and automatic pruning stops when it encounters one.
 
 <a id="web-console"></a>
 

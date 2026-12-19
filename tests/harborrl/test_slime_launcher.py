@@ -8,7 +8,8 @@ import sys
 import pytest
 
 from harborrl.backends.slime_v032 import launcher, placement
-from harborrl.config import ROOT
+from harborrl.config import ROOT, launch_plan, load_config
+from harborrl.data.harbor.native_inspector import inspect_native
 
 
 requires_bash = pytest.mark.skipif(sys.platform == "win32", reason="Requires the Linux Bash launcher")
@@ -143,9 +144,38 @@ def test_shell_final_hook_argv(tmp_path, hook_case):
         assert command[start:start + 4] == ["--eps-clip", "0.2", "--eps-clip-high", "0.28"]
 
 
+@pytest.fixture
+def offline_config(tmp_path):
+    example = ROOT / "examples/native"
+    config = tmp_path / "train_qwen_native.yaml"
+    for name in (config.name, "claude-code-profile.json"):
+        shutil.copyfile(example / name, tmp_path / name)
+
+    # File modes contribute to the digest. Lock the copy with its actual local modes.
+    entry, = json.loads((example / "catalog.json").read_bytes())
+    assert entry["id"] == "hello_world"
+    for source in (example / entry["path"]).rglob("*"):
+        if source.is_file():
+            target = tmp_path / source.relative_to(example)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+    report = inspect_native(tmp_path / entry["path"])
+    assert report["status"] == "NEEDS_PROBE", report["reasons"]
+    entry["task_digest"] = report["task_digest"]
+    (tmp_path / "catalog.json").write_text(json.dumps([entry]), encoding="utf-8")
+    return config
+
+
+def test_offline_preview_plan(offline_config):
+    plan = launch_plan(load_config(offline_config))
+    assert plan["config"]["execution"]["backend"] == "harbor_job"
+    assert plan["config"]["tasks"]["catalog"] == str(offline_config.with_name("catalog.json"))
+    assert plan["config"]["harness"]["profile"] == str(offline_config.with_name("claude-code-profile.json"))
+
+
 @requires_bash
 @pytest.mark.parametrize("existing", [False, True])
-def test_offline_preview_never_installs_or_sources_backends(tmp_path, existing):
+def test_offline_preview_never_installs_or_sources_backends(tmp_path, existing, offline_config):
     # Even a regression must not run the real bootstrap in this test.
     scripts = tmp_path / "scripts"
     scripts.mkdir()
@@ -159,8 +189,7 @@ def test_offline_preview_never_installs_or_sources_backends(tmp_path, existing):
     marker = tmp_path / "side_effect"
     env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(ROOT), "HARBORRL_PYTHON": sys.executable,
            "MARKER": str(marker)}
-    config = ROOT / "examples/native/train_qwen_native.yaml"
-    result = subprocess.run(["bash", script, "--config", config, "--backends", prefix, "--dry-run"],
+    result = subprocess.run(["bash", script, "--config", offline_config, "--backends", prefix, "--dry-run"],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
     assert not marker.exists()
     assert prefix.exists() == existing

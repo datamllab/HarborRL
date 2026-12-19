@@ -42,9 +42,8 @@ def validate_task_ids(values):
     return tuple(values)
 
 
-def _validated(entry, parent, seen):
-    from harborrl.data.harbor.native_inspector import inspect_native
-
+def _validate_lock(entry, seen):
+    """Validate the record without accessing its task directory."""
     if (not isinstance(entry, dict) or set(entry) != _LOCK_FIELDS
             or any(not isinstance(entry[key], str) or not entry[key].strip()
                    for key in ("id", "revision"))):
@@ -64,22 +63,35 @@ def _validated(entry, parent, seen):
             raise ValueError("reward key is required")
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid reward_profile for {name}: {exc}") from exc
+    return profile
+
+
+def _inspect_entry(entry, parent):
+    from harborrl.data.harbor.native_inspector import inspect_native
+
     path = (parent / entry["path"]).resolve()
     report = inspect_native(path, expected_digest=entry["task_digest"])
     if report["status"] != "NEEDS_PROBE":
-        raise ValueError(f'task preflight failed: {name}: {report["reasons"]}')
+        raise ValueError(f'task preflight failed: {entry["id"]}: {report["reasons"]}')
     return {**entry, "path": str(path)}
 
 
-def _read_entries(path, *, jsonl):
+def _read_entries(path, *, jsonl, inspect_tasks):
     seen = set()
+
+    def validate(entry):
+        profile = _validate_lock(entry, seen)
+        if inspect_tasks:
+            entry = _inspect_entry(entry, path.parent)
+        return entry, profile
+
     if jsonl:
         with path.open("rb") as source:
             for index, line in enumerate(source, 1):
                 if not line.strip():
                     raise ValueError(f"blank JSONL catalog line: {index}")
                 try:
-                    yield _validated(strict_json(line.decode("utf-8")), path.parent, seen)
+                    yield validate(strict_json(line.decode("utf-8")))
                 except (ValueError, OSError) as exc:
                     raise ValueError(f"invalid JSONL catalog line {index}: {exc}") from exc
         if not seen:
@@ -90,14 +102,27 @@ def _read_entries(path, *, jsonl):
             raise ValueError("catalog must be a nonempty JSON list")
         for index, entry in enumerate(entries, 1):
             try:
-                yield _validated(entry, path.parent, seen)
+                yield validate(entry)
             except (ValueError, OSError) as exc:
                 raise ValueError(f"invalid JSON catalog entry {index}: {exc}") from exc
 
 
+def select_lock(path: Path, task_id: str) -> tuple[dict, RewardProfile]:
+    """Check the entire catalog but leave path handling to the single-task reader."""
+    validate_task_ids([task_id])
+    selected = None
+    for entry, profile in _read_entries(path, jsonl=path.suffix == ".jsonl", inspect_tasks=False):
+        if entry["id"] == task_id:
+            selected = entry, profile
+    if selected is None:
+        raise ValueError("expected one matching catalog ID")
+    return selected
+
+
 def read_catalog(config, *, jsonl):
     tasks = config["tasks"]
-    entries = list(_read_entries(Path(tasks["catalog"]), jsonl=jsonl))
+    locks = _read_entries(Path(tasks["catalog"]), jsonl=jsonl, inspect_tasks=True)
+    entries = [entry for entry, _ in locks]
     if "ids" not in tasks and not hasattr(config, "task_ids"):
         return entries
     selected = set(validate_task_ids(tasks["ids"] if "ids" in tasks else config.task_ids))
@@ -123,7 +148,8 @@ def write_catalog(path: str | Path, entries: Iterable[dict]) -> Path:
         raise FileExistsError(f"catalog already exists: {target}")
     seen, locks = set(), []
     for entry in entries:
-        lock = _validated(entry, parent, seen)
+        _validate_lock(entry, seen)
+        lock = _inspect_entry(entry, parent)
         root = Path(lock["path"])
         if target.is_relative_to(root):
             raise ValueError(f"catalog cannot be inside a locked task: {lock['id']}")

@@ -27,7 +27,7 @@ def main(argv=None):
         epilog="Example: harborrl run examples/native/tasks/orders --replay --to slime --output out",
     )
     parser.add_argument("path", help="native task directory with table.json (target string), or exact catalog ID")
-    parser.add_argument("--catalog", type=Path, help="locked native catalog for the given ID")
+    parser.add_argument("--catalog", type=Path, help="native .json or .jsonl lock from hub inspect --write-catalog")
     parser.add_argument("--site", default="local", help="local (default), hub (loopback HTTP), or mode-only YAML")
     parser.add_argument("--to", choices=("bundle", "slime"), default="bundle",
                         help="native bundle (default) or Slime sample summary")

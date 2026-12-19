@@ -20,11 +20,26 @@
 
 ---
 
-## Native task smoke
+HarborRL lets you bring your own tasks, switch where rollouts run and read verified trajectory batches from a separate Python program.
 
-Run `bash examples/native/cpu_contract_smoke.sh` from the checkout. A deterministic CPU policy queries a new local table through the native Messages and Qwen tool protocol. The verifier checks the executed lookup, the result consumed on the next turn and the final answer. The JSON receipt contains the call ID, value digests and reward.
+## Replay an external task on CPU
 
-For offline model inference, install compatible PyTorch and Transformers and run `bash examples/native/cpu_contract_smoke.sh --checkpoint /path/to/local-qwen` with an existing trusted, tool-capable Qwen safetensors checkpoint and tokenizer. Both modes use the same read-only executor and verifier. Run `python -m examples.native.export_contract` separately to check synthetic training export.
+After [installation](#install), run this from the checkout in a POSIX shell. It copies [orders](examples/native/tasks/orders) outside the repository, replays a read-only lookup and opens the bundle in a fresh process.
+
+```bash
+work="$(mktemp -d)" || exit 1
+cp -R examples/native/tasks/orders "$work/orders"
+uv run harborrl run "$work/orders" --replay --output "$work/bundle"
+uv run harborrl bundle verify "$work/bundle" --allow-synthetic
+uv run python - "$work/bundle" <<'PY'
+import sys
+from harborrl.export.bundle import read_bundle
+batch, _ = read_bundle(sys.argv[1], allow_synthetic=True)
+print(batch.schema_version, [t.reward for t in batch.groups[0].trajectories])
+PY
+```
+
+`CONTRACT_READY` means synthetic evidence only. Replay runs no task scripts, model or training. See [task locks, deployment options and the standalone adapter](docs/deployment.md#portable-tasks) for the next steps.
 
 ## News
 
@@ -87,8 +102,8 @@ uv run pytest
 From the Linux checkout root, import [two questions](examples/math/questions.jsonl), score [sample answers](examples/math/reward_trials.jsonl), then preview a training plan. No model weights or GPU are required.
 
 ```bash
-mkdir -p runs
-DATA="$(mktemp -d "$PWD/runs/math.XXXXXX")/data"
+work="$(mktemp -d)" || exit 1
+DATA="$work/data"
 uv run harborrl data import examples/math/questions.jsonl --output "$DATA" \
   --source "HarborRL arithmetic demo" --license MIT --verifier exact_rational_v1
 uv run harborrl reward test --dataset "$DATA" --samples examples/math/reward_trials.jsonl
@@ -122,10 +137,10 @@ uv run harborrl train --config "$CONFIG" -model qwen3-8B -harness claude-code -t
 uv run harborrl train "$CONFIG"
 ```
 
-For a bootstrap-aware YAML launch, use:
+Preview the plan offline with the command below. Removing `--dry-run` can install missing backends and launch training. Obtain approval first.
 
 ```bash
-bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR"
+bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR" --dry-run
 ```
 
 The YAML pins checkpoints, workers, serving settings, GPU topology, sampling limits, and output locations. Start from [examples/native/train_qwen_native.yaml](examples/native/train_qwen_native.yaml) and keep site-specific files outside the repository.
@@ -139,7 +154,8 @@ These 25-second walkthroughs show the same CPU Hello World example through the C
 After [installation](#install), run:
 
 ```bash
-uv run harborrl hello --out-dir demo/hello
+work="$(mktemp -d)" || exit 1
+uv run harborrl hello --out-dir "$work/hello"
 ```
 
 ![HarborRL CLI demo: run Hello World, inspect rewards 0 and 1, and list the exported files](assets/demos/harborrl-cli-en.gif)

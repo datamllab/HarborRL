@@ -136,6 +136,29 @@ def test_selected_catalog_lock_and_runtime_recheck(orders, tmp_path):
         collect(locked, replay=True)
 
 
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_catalog_does_not_bypass_local_file_checks(orders, tmp_path, suffix):
+    entry = {"id": "orders", "revision": "v1", "path": orders.name,
+             "task_digest": lock_task(orders).task_digest, "reward_profile": {}}
+    catalog = tmp_path / ("catalog" + suffix)
+
+    def select(path):
+        row = {**entry, "path": str(path)}
+        catalog.write_text(json.dumps(row if suffix == ".jsonl" else [row]))
+        return lock_task("orders", catalog=catalog)
+
+    with pytest.raises(ValueError, match="local filesystem"):
+        select("//server/share/orders")
+    os.link(orders / "table.json", tmp_path / "alias")
+    with pytest.raises(ValueError, match="regular task file"):
+        select(orders.name)
+    (tmp_path / "alias").unlink()
+    alias = tmp_path / "linked"
+    alias.symlink_to(orders, target_is_directory=True)
+    with pytest.raises(ValueError, match="links"):
+        select(alias)
+
+
 def test_trusted_sources_still_require_matching_valid_evidence(orders):
     batch, groups = collect(orders, replay=True)
     with pytest.raises(ValueError, match="exactly one"):

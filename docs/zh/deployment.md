@@ -31,22 +31,110 @@ bash scripts/bootstrap_backends.sh "$BACKEND_DIR"
 
 核实各端同路径的共享存储、所选 SSH 连接，以及各调用端（含任务容器）的路由和域名解析。
 
+<a id="portable-tasks"></a>
+
+## 在 CPU 上接入自己的任务
+
+以下示例从仓库根目录的 POSIX shell 运行。先激活已安装核心包的环境（用 uv 安装后执行 `. .venv/bin/activate`）。每次输出都用任务目录外的新建本地目录。CPU 流程无需模型、容器、PyTorch 或 Slime。
+
+### 检查、锁定与回放
+
+```bash
+work="$(mktemp -d)" || exit 1
+mkdir "$work/tasks"
+cp -R examples/native/tasks/orders "$work/tasks/orders"
+catalog="$work/tasks.jsonl"
+harborrl hub inspect --tasks-dir "$work/tasks" --dataset example --revision v1 \
+  --run-dir "$work/inspection" --task orders --write-catalog "$catalog"
+harborrl run orders --catalog "$catalog" --replay --site local --to bundle --output "$work/bundle"
+harborrl bundle verify "$work/bundle" --allow-synthetic
+```
+
+`hub inspect` 在本地读取任务，无需连接 Hub。`NEEDS_PROBE` 表示通过静态检查。新建的 `.json` 数组或 `.jsonl` 文件只收录本次检查中符合条件的任务。重复指定 `--task ID` 选择子集，省略时收录全部合格任务。使用固定的源修订版。`--reward-profile FILE` 为所选任务绑定同一份 JSON 配置，例如 `{"key":"accuracy","scale":2,"offset":-1,"raw_range":[0,1]}`。键名须与验证器实际输出一致。
+
+每条锁记录包含唯一的 `id`、`revision`、相对于清单的 `path`、`task_digest` 和 `reward_profile`。回放校验全部记录，只打开精确匹配 ID 的任务目录，内容有变就拒绝。清单和任务须放在本地，避免使用链接。也可直接传任务目录，此时使用默认奖励配置。必须显式指定 `--replay`。这个两轮订单查表示例读取 `instruction.md` 和大小受限、含字符串 `target` 的 `table.json`，不会执行任务脚本或启动 Harbor 作业。
+
+保留同一命令，更换 `--site`、`--to` 和新的 `--output` 目录即可切换组合。`--site` 也接受仅含 `mode: local` 或 `mode: hub` 的 YAML 文件。
+
+| 运行位置 | `--to bundle`（默认） | `--to slime` |
+| --- | --- | --- |
+| `--site local`（默认） | 进程内采集并发布已验证的批次包 | 校验逐轮样本并写出 `slime-summary.json` |
+| `--site hub` | 通过回环地址提交、领取、报告，再发布批次包 | 经同一回环流程校验逐轮样本 |
+
+临时 Hub 绑定 `127.0.0.1` 的随机端口，返回时关闭。四种组合都产生 `CONTRACT_READY` 合成证据。Slime 模式只检查样本转换，不启动训练器。训练会拒绝合成证据。
+
+### 离线生成训练输入
+
+把同一清单用于[训练模板](../../examples/native/train_qwen_native.yaml)。仅在这次预览中保留模型和部署占位符。训练路径先检查清单中的**全部**任务目录，再按清单顺序选取 `-task ID` 或 YAML `tasks.ids` 指定的任务。
+
+```bash
+harborrl train examples/native/train_qwen_native.yaml --set "tasks.catalog=$catalog" \
+  -task orders --dry-run > "$work/plan.json"
+python -m harborrl.platform.native_train "$work/plan.json" --materialize-only "$work/inputs"
+```
+
+`--materialize-only` 复核已固定的原生计划，在新目录中写出 `config/native_catalog.json` 和 `config/native_tasks.jsonl`。请保留原始文件及其位置。任务或配置变更后，先复核，再重新生成锁和计划。此过程不做在线探测或训练。
+
+### 在独立程序中扩展和读取批次
+
+将[独立适配器](../../examples/native/orders_adapter.py) 复制到任意目录。可用 `--input` 指定 JSON 记录，例如 `{"schema":"orders/v1","order_id":"parcel-7","revision":"v1","status":"packed"}`。省略时使用内置记录。受信任的 Python 程序将其映射为静态任务，调用 `harborrl.tasks.write_catalog`，再按 ID 回放。
+
+```bash
+ext="$(mktemp -d)" || exit 1
+cp examples/native/orders_adapter.py "$ext/"
+(cd "$ext" && python orders_adapter.py --output delivery)
+python - "$ext/delivery/bundle" <<'PY'
+import sys
+from harborrl.export.bundle import read_bundle, acknowledge_bundle
+from harborrl.export.validate import validate_batch
+batch, groups = read_bundle(sys.argv[1], allow_synthetic=True)
+validate_batch(batch)
+print(batch.schema_version, len(groups))
+print(acknowledge_bundle(sys.argv[1], consumer="orders-reader", allow_synthetic=True))
+PY
+```
+
+`read_bundle` 检查提交标记、清单及分片，再重建 `TrainingBatch` 和分组的 Native IR v2。重复执行 `harborrl bundle ack "$ext/delivery/bundle" --consumer orders-reader --allow-synthetic` 会再次校验并返回同一回执。`received` 只确认接收（`training_committed: false`）。使用真实证据时省略合成授权。调用 `harborrl.portable.collect` 或 `run` 时，可以关闭回放，在受信任的 `collector(locked_task)` 与 `ir_groups` 两者中选一个。两种来源都须提供与任务及奖励摘要匹配的完整 IR 嵌套列表。采集器在调用者进程中运行，自行控制超时。
+
+另可运行 `bash examples/native/cpu_contract_smoke.sh` 检查 Messages/Qwen 工具调用。加 `--checkpoint "$LOCAL_QWEN"` 可用受信任、支持工具调用的 safetensors 权重、分词器、PyTorch 和 Transformers 做离线推理。`python -m examples.native.export_contract` 可单独检查合成导出。
+
+## 为文本建索引并续读
+
+`data index` 按输入顺序将单个 UTF-8 JSONL 或 CSV 文件流式写入分片。自定义字段可用 `--input-column`、`--id-column`、`--target-column` 或 `--split-column` 指定。建索引时答案可选。发布后请保持目录内容不变。
+
+```bash
+text="$(mktemp -d)" || exit 1
+harborrl data index examples/math/questions.jsonl --source example --license MIT --output "$text/index"
+harborrl data sample "$text/index" --limit 1 --json > "$text/page.json"
+cursor="$(python -c 'import json, sys; print(json.load(sys.stdin)["cursor"])' < "$text/page.json")"
+harborrl data sample "$text/index" --cursor "$cursor" --limit 1 --json
+harborrl data sample "$text/index" --limit 2 --for-import > "$text/rows.jsonl"
+harborrl data import "$text/rows.jsonl" --source example --license MIT \
+  --verifier exact_rational_v1 --output "$text/math"
+```
+
+`sample` 会验证访问的每个分片，每次最多读取 100 行（默认 1 行）。处理完当前页再保存 `cursor`，`done` 为真时结束。游标绑定数据集摘要和下一行偏移。不加 `--json` 时，标准输出为 JSONL，游标写到标准错误。最后两条命令从第零行开始，将有答案的样本映射为 `task_id`、`prompt` 和 `reference`。原有数学导入器仍会核对来源、许可证、验证器、跨划分泄漏，以及输入和输出各自的 16 MiB 限制。数学训练使用导出的 `tasks.jsonl`。文本索引不能代替原生任务清单。
+
 <a id="configuration-wizard"></a>
 
 ## 用向导生成配置
 
-离线向导生成配套的训练配置（schema 2）和部署配置（schema 1）。选择模型、任务提供方或智能体框架前，先查看已注册能力。数据集支持状态和本地是否有任务文件是两个独立字段。
+向导生成配套的训练配置（schema 2）和部署配置（schema 1）。选择模型、任务提供方或智能体框架前，先查看已注册能力。数据集支持状态和本地是否有任务文件是两个独立字段。
 
 ```bash
 harborrl options deployments --json
 harborrl options fields --json
 ```
 
-使用 `harborrl hub inspect --tasks-dir "$TASKS" --dataset "$DATASET" --revision "$REVISION" --run-dir "$INSPECTION"` 检查固定修订版的 Harbor 任务。从符合条件的 `NEEDS_PROBE` 记录构建[任务清单](../../examples/native/catalog.jsonl)，填写稳定的 `id`、`revision`、检查所得的 `path` 和 `task_digest`，以及验证器的 `reward_profile`。保留无效和不支持状态。
+[检查并锁定](#portable-tasks)固定修订版的 Harbor 任务。在答案文件中将 `training.tasks.catalog` 设为生成的清单路径。保留检查报告，以便查看无效和不支持的任务。
 
 在 GPU 端准备检查点和参考模型，加载实际使用的分词器，通过 `harborrl.rollout.runtime.tokenizer_fingerprint(tokenizer)` 获取分词器及模板摘要。准备固定版本的智能体配置，以及 Sandbox 所需的镜像绑定。替换[答案模板](../../examples/options)中的所有占位符。
 
+缺少任一指纹、交互配置或指定 `--prepare-model` 时，`init` 会调用目标端 Python 加载本地分词器。请先授权访问目标端，包括配置的 SSH 连接。若需保持离线，可在答案中填好两个摘要，或先用 `--save-draft` 保存草稿，之后用 `--resume DRAFT_JSON` 继续。
+
 ```bash
+site="$(mktemp -d)" || exit 1
+NEW_SITE="$site/configuration"
 harborrl init --answers "$ANSWERS" --out-dir "$NEW_SITE"
 harborrl validate "$NEW_SITE/config.yaml" --deployment "$NEW_SITE/deployment.yaml" --check-files --json
 ```
@@ -61,10 +149,11 @@ harborrl validate "$NEW_SITE/config.yaml" --deployment "$NEW_SITE/deployment.yam
 CONFIG="$NEW_SITE/config.yaml"
 DEPLOYMENT="$NEW_SITE/deployment.yaml"
 harborrl train "$CONFIG" --deployment "$DEPLOYMENT" --dry-run
-harborrl doctor --config "$CONFIG" --deployment "$DEPLOYMENT"
 ```
 
-试运行解析启动计划。doctor 检查控制端、GPU 端、执行器及控制链路地址。服务模式需公布各端可达的非回环地址，端口须与配置一致。凭据保存在 YAML 之外。SSH 目标使用自己的工作副本和解释器。
+预览仅解析计划，不安装后端。`bash scripts/launch_native.sh --config "$CONFIG" --dry-run` 同样离线运行。该脚本按默认规则查找部署配置，预览时若指定 `--backends`，该目录须已有 `harborrl-backend.env`。退出预览模式后，只要传入 `--backends`，即使用脚本的 `--doctor` 也可能安装缺失的后端。
+
+在线检查获授权后，执行 `harborrl doctor --config "$CONFIG" --deployment "$DEPLOYMENT"` 检查控制端、GPU 端、执行器及控制链路地址。服务模式需公布各端可达的非回环地址，端口须与配置一致。凭据保存在 YAML 之外。SSH 目标使用自己的工作副本和解释器。
 
 逐角色说明`ready`、`not_ready` 或 `unknown`，列出命令、退出状态、依据、待查原因及能解决当前问题的最小操作。所有可静态核实的角色检查、doctor 和启动计划通过后才能记录 `deployment_preflight`。在线网关和镜像检查可以待定。实际训练需另获授权，只有真实训练记录才能支持 `training` 级别。
 
@@ -72,13 +161,25 @@ harborrl doctor --config "$CONFIG" --deployment "$DEPLOYMENT"
 
 ## 用远程执行器进行 Hub 训练
 
-设置 `manager.mode: hub`、`hub_port`、可达的 `hub_url`、GPU 池和 `rollout.provider: hub_pull`。Hub 协调尝试。执行器拉取尝试、执行任务并发布轨迹。训练端接纳前核验摘要、槽位身份、就绪状态和策略版本。默认使用 Docker，[Sandbox](sandbox-rollout.md) 遵循相同约束。
+在可信网络中运行，启动服务和执行任务分别取得授权。配置 `manager.mode: hub`、`manager.hub_port`、可达的 `manager.hub_url`、`manager.gpu_pool`、`manager.run_token_file`、持久化的 `storage.run_root` 和 `rollout.provider: hub_pull`。用 `python -m harborrl.deployment.hub_server "$DEPLOYMENT"` 启动一个管理器。仅选择部署 YAML 不会自动向 Hub 提交作业。管理器通过 `POST /hub/runs` 接收审核过的计划和部署对象。执行器拉取尝试并发布轨迹，训练端核验摘要、槽位身份、就绪状态和策略版本。默认使用 Docker，[Sandbox](sandbox-rollout.md) 遵循相同约束。
 
-在训练端设置 `HARBORRL_HUB_URL` 和 `HARBORRL_HUB_TOKEN_FILE`。Ray 可通过 `HARBORRL_HUB_ENV_FILE` 读取这些设置。每个执行器都须设置 `HARBORRL_HUB_ATTEMPT_MIRROR`，指向训练端可见的同一绝对共享路径。若任务根目录不同，用 `HARBORRL_HUB_TASK_PATH_MAP` 指定映射（多个 `shared_path=worker_path` 用逗号分隔）。从执行环境内部验证网关可达性。
+要启用真实 Hub rollout，请取消设置 `HARBORRL_ROLLOUT_SERVICE_URL`，向训练端提供 `HARBORRL_HUB_URL` 和 `HARBORRL_HUB_TOKEN_FILE`。本地启动及使用 Ray 时，导出 `HARBORRL_HUB_ENV_FILE`，指向含这些设置和下方训练端选项的共享 JSON 对象。进程环境变量优先。每个执行器都须设置 `HARBORRL_HUB_ATTEMPT_MIRROR`，指向训练端可见的同一绝对共享路径。若任务根目录不同，在训练端用 `HARBORRL_HUB_TASK_PATH_MAP` 指定映射（多个 `shared_path=worker_path` 用逗号分隔）。从执行环境内部验证网关可达性。
 
-若要让首次导入 Transformers 与训练端模型启动重叠，请提前启动每个常驻的 `python -m harborrl.deployment.hub_client --node-type rollout` 进程，在原有参数（含 `--profile`）上加 `--prewarm-transformers`。预热默认关闭。每个进程在轮询前导入一次 `AutoTokenizer`，期间不领取任务、不加载模型。`prewarm_transformers` 日志记录进程号、状态和耗时（秒）。导入失败后仍会轮询。每次实时请求仍按原流程导入、加载并校验各自的分词器。
+| 可选控制项 | 行为 |
+| --- | --- |
+| 训练端 `HARBORRL_HUB_SUBMIT_BATCH_SIZE=8` | 取值 1–64，默认 1。大于 1 时先用 `GET /hub/rollout_tasks/capabilities` 协商，遵守服务端上限。缺少上限或收到 HTTP 404、405、501 时回退到逐条提交。批量 POST 结果不明时，切勿拆成单条重发。 |
+| 训练端 `HARBORRL_HUB_STATUS_WAIT_S=10` | 等待任一待处理尝试结束。响应不含 `long_poll` 时恢复普通轮询。 |
+| rollout 执行器 `--pull-wait-s 10` | 等待可领取任务。快速空响应仍会触发退避。两种等待均默认 0 秒，上限 20 秒。管理器等待名额耗尽时可立即返回。 |
+
+### 取消和恢复受管运行
+
+使用返回的运行 ID 和已配置的令牌调用 `DELETE /hub/runs/{run_id}`，再通过 `GET /hub/runs/{run_id}` 核对 `cancelled` 和 `unconfirmed_tasks`。取消会阻止新提交和排队任务继续派发，无法终止远程进程。已领取的 GPU 资源仍被占用，直到所属执行器报告。迟到的报告不能将已取消任务改为成功。复用资源前，须在所属主机核实执行进程、容器和标有 `cleanup_required` 的任务。
+
+**每个运行根目录仅使用一个管理器**。同时保留 `hub-events.jsonl` 和 `hub-rollout-reports.jsonl`。用原目录重启可恢复身份、取消记录和已报告的结果。未完成工作会标为 `unknown`，不会自动重新排队。通过 `POST /hub/rollout_tasks/status` 发送 `{"task_ids":["..."]}` 查询原任务 ID，向原执行器核实未确认的报告。日志损坏时停止操作，保留证据，确认清理后另起新运行。
 
 ### 同一策略版本内的尝试调度
+
+若要让首次导入 Transformers 与训练端模型启动重叠，请提前启动每个常驻的 `python -m harborrl.deployment.hub_client --node-type rollout` 进程，在原有参数（含 `--profile`）上加 `--prewarm-transformers`。预热默认关闭。每个进程在轮询前导入一次 `AutoTokenizer`，期间不领取任务、不加载模型。`prewarm_transformers` 日志记录进程号、状态和耗时（秒）。导入失败后仍会轮询。每次实时请求仍按原流程导入、加载并校验各自的分词器。
 
 训练仍严格同步。先完成整批 rollout，再更新权重。`deployment.layout: split` 分开分配训练和推理 GPU。多槽执行器可以在同一权重版本内重叠执行推理、工具调用和验证。两者都不会开启跨版本并行训推。
 
@@ -126,6 +227,35 @@ python -m harborrl.deployment.hub_client --node-type rollout \
 ## 服务关闭与恢复
 
 GPU 端运行一个 Slime 作业。RolloutService 通过 HTTP 传递路径和摘要，轨迹保存在共享存储中。提交超时后轮询原组。重启后，已完成组返回持久化结果。状态未知的组会阻止继续接纳任务。核实资源清理，保留记录，并用新运行继续。关闭服务时，既要排空生成请求，也要等待执行器完成清理。参见[运行恢复](sandbox-rollout.md#runtime-recovery)。
+
+## 提交和恢复检查点
+
+将 `training.resume` 指向上次保存的**检查点根目录**，其中包含 `latest_checkpointed_iteration.txt` 和 `iter_<step>` 目录。原生启动器保存到 `$CKPT_ROOT/$RUN_ID`。下一次运行使用新的输出根目录。`training.max_ckpt_keep` 默认为 2。
+
+可信写端须记录计划写出的完整文件集合，并在写入时记录每个文件的实际字节数和 SHA-256。必须包括 `.metadata`、`common.pt`、`metadata.json`（后端为 `torch_dist`）以及所有顶层 `.distcp` 分片。下方 JSON 展示单分片格式，字节数和摘要均须替换为写端记录。`step` 是非负整数，`bytes` 为正整数，摘要为 64 位小写十六进制字符串。不得扫描落盘目录来推断文件集合是否完整。
+
+```json
+{
+  "step": 7,
+  "files": {
+    ".metadata": {"bytes": 123, "sha256": "<writer digest>"},
+    "common.pt": {"bytes": 456, "sha256": "<writer digest>"},
+    "metadata.json": {"bytes": 78, "sha256": "<writer digest>"},
+    "__0_0.distcp": {"bytes": 900, "sha256": "<writer digest>"}
+  }
+}
+```
+
+所有 rank 完成后，在**更新迭代指针之前**，由写端用自己的清单文件执行一次提交。仅在成功后更新指针。
+
+```bash
+python -m harborrl.platform.checkpoint_guard commit \
+  --checkpoint-root "$CKPT_ROOT/$RUN_ID" --manifest "$WRITER_JSON"
+```
+
+Python 写端也可直接调用 `harborrl.platform.checkpoint_guard.commit_checkpoint(root, step, expected_files=manifest["files"])`。仅允许可信写端写入 `.harborrl-commits`。清单和标记可以检测损坏，无法认证写端身份。未接入该接口的 Slime 写端**不会自动生成证明**。
+
+旧检查点可能出现在 `complete_checkpoints(root)` 中并标为 `verified=False`。它们受自动清理保护，不能用于受保护的恢复。指针所指的最新检查点若缺少有效证明，会阻止自动清理和恢复，不会回退到更早的迭代。请在 `retention.jsonl` 中查看 `retention_blocked`。只能用可信写端的原始记录为尚未提交的存档补交证明，或重新保存可验证的检查点。旧文件应保留至单独核实完毕。
 
 <a id="web-console"></a>
 

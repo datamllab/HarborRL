@@ -20,11 +20,26 @@
 
 ---
 
-## 原生任务冒烟检查
+HarborRL 让你接入自己的任务，切换 rollout 的运行位置，并从独立的 Python 程序读取经过验证的轨迹批次。
 
-在检出目录运行 `bash examples/native/cpu_contract_smoke.sh`。确定性 CPU 策略通过原生 Messages 与 Qwen 工具协议查询新生成的本地表格。验证器核对实际查询、下一轮收到的返回值与最终答案。JSON 收据记录调用 ID、值摘要和奖励。
+## 在 CPU 上回放外部任务
 
-如需离线模型推理，安装兼容的 PyTorch 与 Transformers，然后运行 `bash examples/native/cpu_contract_smoke.sh --checkpoint /path/to/local-qwen`，指定已有、受信任且支持工具调用的 Qwen safetensors 权重与分词器目录。两种模式使用同一只读执行器与验证器。可单独运行 `python -m examples.native.export_contract` 检查合成训练数据导出。
+完成[安装](#安装)后，在仓库根目录的 POSIX shell 中运行以下命令。它会把 [orders](examples/native/tasks/orders) 复制到仓库外，回放一次只读查表，再用新进程打开批次包。
+
+```bash
+work="$(mktemp -d)" || exit 1
+cp -R examples/native/tasks/orders "$work/orders"
+uv run harborrl run "$work/orders" --replay --output "$work/bundle"
+uv run harborrl bundle verify "$work/bundle" --allow-synthetic
+uv run python - "$work/bundle" <<'PY'
+import sys
+from harborrl.export.bundle import read_bundle
+batch, _ = read_bundle(sys.argv[1], allow_synthetic=True)
+print(batch.schema_version, [t.reward for t in batch.groups[0].trajectories])
+PY
+```
+
+`CONTRACT_READY` 仅代表合成证据通过契约检查。回放不会执行任务脚本、调用模型或启动训练。下一步见[任务锁、部署选项和独立适配器](docs/zh/deployment.md#portable-tasks)。
 
 ## News
 
@@ -85,8 +100,8 @@ uv run pytest
 在 Linux 源码根目录运行以下命令，依次导入[两道题](examples/math/questions.jsonl)、检查[样例回答](examples/math/reward_trials.jsonl)的奖励、预览训练计划。全程无需模型权重或 GPU。
 
 ```bash
-mkdir -p runs
-DATA="$(mktemp -d "$PWD/runs/math.XXXXXX")/data"
+work="$(mktemp -d)" || exit 1
+DATA="$work/data"
 uv run harborrl data import examples/math/questions.jsonl --output "$DATA" \
   --source "HarborRL arithmetic demo" --license MIT --verifier exact_rational_v1
 uv run harborrl reward test --dataset "$DATA" --samples examples/math/reward_trials.jsonl
@@ -120,10 +135,10 @@ uv run harborrl train --config "$CONFIG" -model qwen3-8B -harness claude-code -t
 uv run harborrl train "$CONFIG"
 ```
 
-如需让 YAML 启动过程自动感知并引导后端，请使用：
+用下列命令离线预览。去掉 `--dry-run` 可能会安装缺失的后端并启动训练，请先取得授权。
 
 ```bash
-bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR"
+bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR" --dry-run
 ```
 
 YAML 文件还会固定 checkpoint、worker、serving 设置、GPU 拓扑、采样限制和输出位置。可以从[示例配置](examples/native/train_qwen_native.yaml)开始，并把站点专属文件保存在仓库外。
@@ -137,7 +152,8 @@ YAML 文件还会固定 checkpoint、worker、serving 设置、GPU 拓扑、采�
 完成[安装](#安装)后运行：
 
 ```bash
-uv run harborrl hello --out-dir demo/hello
+work="$(mktemp -d)" || exit 1
+uv run harborrl hello --out-dir "$work/hello"
 ```
 
 ![HarborRL CLI 演示：运行 Hello World、查看奖励 0 和 1，并列出导出文件](assets/demos/harborrl-cli-zh.gif)

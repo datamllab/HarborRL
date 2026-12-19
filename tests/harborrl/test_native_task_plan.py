@@ -15,6 +15,7 @@ from harborrl.cli import main
 from harborrl.config import ROOT, launch_plan, load_config
 from harborrl.config.native import catalog
 from harborrl.platform import evidence, native_train
+from harborrl.portable import lock_task
 from harborrl.tasks import write_catalog
 from harborrl.tasks.content import tree_digest
 from harborrl.tasks.jsonl_provider import JsonlTaskProvider
@@ -134,8 +135,9 @@ def test_inspection_ambiguous_empty_or_unsafe_output(tmp_path):
 
 
 @pytest.mark.parametrize('suffix, provider', [('.json', NativeTaskProvider()), ('.jsonl', JsonlTaskProvider())])
-@pytest.mark.parametrize('fault', ['duplicate id', 'duplicate key', 'bad profile', 'NaN', '1e999',
-                                   'unexpected field', 'task change'])
+@pytest.mark.parametrize('fault', ['duplicate id', 'duplicate key', 'duplicate field', 'bad profile',
+                                   'blank key', 'bad range', 'NaN', '1e999', 'malformed row', 'blank id',
+                                   'missing revision', 'bad digest', 'unexpected field', 'task change'])
 def test_strict_native_locks(tmp_path, suffix, provider, fault):
     first = make_task(tmp_path / 'A')
     second = make_task(tmp_path / 'B')
@@ -145,9 +147,23 @@ def test_strict_native_locks(tmp_path, suffix, provider, fault):
         second['provider'] = 'example:unknown'
     elif fault == 'bad profile':
         second['reward_profile']['scale'] = True
+    elif fault == 'blank key':
+        second['reward_profile']['key'] = ' '
+    elif fault == 'bad range':
+        second['reward_profile']['raw_range'] = [1, 0]
+    elif fault == 'blank id':
+        second['id'] = ' '
+    elif fault == 'missing revision':
+        del second['revision']
+    elif fault == 'bad digest':
+        second['task_digest'] = 'z' * 64
     elif fault == 'task change':
         (tmp_path / 'B' / 'instruction.md').write_text('changed')
     row = json.dumps(second)
+    if fault == 'malformed row':
+        row = row[:-1]
+    if fault == 'duplicate field':
+        row = row.replace('"id":', '"id":"other", "id":')
     if fault == 'duplicate key':
         row = row.replace('"key":', '"key":"other", "key":')
     if fault in ('NaN', '1e999'):
@@ -155,8 +171,19 @@ def test_strict_native_locks(tmp_path, suffix, provider, fault):
     path = tmp_path / ('catalog' + suffix)
     rows = [json.dumps(first), row]
     path.write_text('\n'.join(rows) if suffix == '.jsonl' else '[' + ','.join(rows) + ']')
-    with pytest.raises(ValueError, match='line 2' if suffix == '.jsonl' else None):
+    error = 'line 2' if suffix == '.jsonl' else None
+    with pytest.raises(ValueError, match=error):
         provider.catalog({'tasks': {'catalog': str(path)}})
+    if fault == 'task change':
+        assert lock_task('A', catalog=path).task_digest == first['task_digest']
+        with pytest.raises(ValueError, match='content changed'):
+            lock_task('B', catalog=path)
+    else:
+        # A match on the first line must not hide invalid metadata later in the catalog.
+        with pytest.raises(ValueError, match=error):
+            lock_task('A', catalog=path)
+        with pytest.raises(ValueError, match=error):
+            lock_task('B', catalog=path)
 
 
 def test_jsonl_blank_line_and_invalid_reward_binding(tmp_path):
@@ -170,6 +197,8 @@ def test_jsonl_blank_line_and_invalid_reward_binding(tmp_path):
     target.write_text(json.dumps(row) + '\n\n')
     with pytest.raises(ValueError, match='blank JSONL catalog line: 2'):
         JsonlTaskProvider().catalog({'tasks': {'catalog': str(target)}})
+    with pytest.raises(ValueError, match='blank JSONL catalog line: 2'):
+        lock_task('A', catalog=target)
 
 
 def run_python(*args):
@@ -241,6 +270,26 @@ def test_train_json_replay_in_new_process(tmp_path, monkeypatch, suffix):
     assert len(prompts) == 1 and prompts[0]['metadata']['native_task'] == locked[0]
     assert prompts[0]['task'] == 'Instruction for A\n'
     assert ('task_provider' in prompts[0]['metadata']) == (suffix == '.jsonl')
+
+
+def test_inspected_orders_materialize_with_training_template(tmp_path, capsys, monkeypatch):
+    template = ROOT / 'examples/native/train_qwen_native.yaml'
+    task = shutil.copytree(template.parent / 'tasks/orders', tmp_path / 'tasks/orders')
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / 'tasks.jsonl'
+    assert main([*inspect_args(tmp_path), '--task', 'orders', '--write-catalog', str(target)]) == 0
+    assert json.loads(capsys.readouterr().out)['locked_tasks'] == ['orders']
+    assert main(['train', str(template), '--set', f'tasks.catalog={target.as_posix()}',
+                 '-task', 'orders', '--dry-run']) == 0
+    plan = tmp_path / 'plan.json'
+    plan.write_text(capsys.readouterr().out, encoding='utf-8')
+    assert native_train.main([str(plan), '--materialize-only', str(tmp_path / 'inputs')]) == 0
+    paths = json.loads(capsys.readouterr().out)
+    entry, = read_json(paths['materialized_catalog'])
+    row, = read_lines(Path(paths['prompt_data']))
+    assert entry['id'] == 'orders' and entry['task_digest'] == tree_digest(task)
+    assert row['metadata']['native_task'] == entry
+    assert row['task'] == (task / 'instruction.md').read_text(encoding='utf-8')
 
 
 def test_selection_and_legacy_plans(tmp_path):

@@ -1,13 +1,13 @@
 """Lock one local native task without loading any task code."""
 from __future__ import annotations
 
-import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from harborrl.data.harbor.native_inspector import inspect_native
-from harborrl.trajectories.native import RewardProfile, read_json
+from harborrl.tasks.locks import select_lock
+from harborrl.trajectories.native import RewardProfile
 
 
 def local_path(path):
@@ -55,26 +55,14 @@ class LockedTask:
 
 def lock_task(path, *, catalog=None):
     """Accept a directory or one exact ID from a native catalog, never a fallback."""
-    expected, profile = None, RewardProfile()
-    if catalog is not None:
+    if catalog is None:
+        expected, profile = None, RewardProfile()
+    else:
         catalog = local_path(catalog)
-        entries = read_json(catalog)
-        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
-            raise ValueError("expected a native task catalog")
-        # Only open the selected task. Other entries can refer to private datasets.
-        matches = [e for e in entries if e.get("id") == path]
-        if len(matches) != 1 or not isinstance(path, str) or not path.strip():
-            raise ValueError("expected one matching catalog ID")
-        entry = matches[0]
-        if (set(entry) != {"id", "revision", "path", "task_digest", "reward_profile"}
-                or not isinstance(entry["revision"], str) or not entry["revision"].strip()
-                or not isinstance(entry["path"], str) or not entry["path"].strip()
-                or not isinstance(entry["task_digest"], str)
-                or not re.fullmatch("[0-9a-f]{64}", entry["task_digest"])
-                or not isinstance(entry["reward_profile"], dict)):
-            raise ValueError("invalid native catalog lock")
+        _check_file(catalog)
+        entry, profile = select_lock(catalog, path)
+        # Check links before resolving the selected path. Other tasks may be unavailable.
         path = catalog.parent / local_path(entry["path"])
         expected = entry["task_digest"]
-        profile = RewardProfile(**entry["reward_profile"])
     root = local_path(path).absolute()
     return LockedTask(root, _inspect(root, expected), profile)

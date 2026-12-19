@@ -67,14 +67,14 @@ def main(argv=None):
                 "  run        Replay a native order lookup on CPU without training\n"
                 "  bundle     Inspect and receive native trajectory bundles\n"
                 "  hello      Run the first-use walkthrough\n"
-                "  data       Import local math tasks with data import\n"
+                "  data       Import math tasks or index and sample local text data\n"
                 "  reward     Diagnose sample rewards with reward test\n"
                 "  list       List models, harnesses, tasks or algorithms\n"
                 "  options    Browse configuration options\n"
                 "  init       Create a configuration bundle\n"
                 "  validate   Check a configuration offline\n"
                 "  web        Start the local console\n"
-                "  hub        Manage task datasets\n"
+                "  hub        Inspect local native tasks and write a JSON or JSONL catalog\n"
                 "  profile    Inspect profiling data\n"
                 "  distill    Plan and run distillation"),
     )

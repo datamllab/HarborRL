@@ -160,6 +160,19 @@ function workerHelp(path) {
   if (path.includes("task_roots")) return "Absolute directory containing the task files on this worker.";
   return "Unique worker name using letters, numbers and hyphens.";
 }
+function externalTaskPackageNote() {
+  const providers = state.bootstrap?.catalog?.external_providers;
+  const rows = (Array.isArray(providers) ? providers : [])
+    .filter((item) => item && item.id)
+    .map((item) => {
+      const outputs = (Array.isArray(item.capabilities) ? item.capabilities : []).join(", ");
+      const release = `${escapeHtml(item.package || "unknown package")}${item.package_version ? ` ${escapeHtml(item.package_version)}` : ""}`;
+      const protocol = item.protocol_version == null ? "unknown" : `v${escapeHtml(item.protocol_version)}`;
+      return `<dt>Provider</dt><dd>${escapeHtml(item.id)} · protocol ${protocol} · ${release} · status: ${escapeHtml(item.status || "unknown")}${outputs ? ` · outputs: ${escapeHtml(outputs)}` : ""}</dd>`;
+    });
+  if (!rows.length) return "";
+  return `<div class="full model-preparation"><p class="muted">Read-only: external task packages declared on this machine. Each entry only declares manifest-generation capability for a locked task catalog; it is not verified and not trainable. Nothing is run or installed from this page.</p><details><summary>Declared external task packages (${rows.length})</summary><dl>${rows.join("")}</dl></details></div>`;
+}
 const section = (title, content) =>
   `<section class="form-section"><div class="section-heading"><h2>${title}</h2></div><div class="form-grid">${content}</div></section>`;
 function renderForm() {
@@ -283,6 +296,7 @@ function renderForm() {
         placeholder: "/srv/inputs/tasks.jsonl",
         hint: "An existing locked JSON / JSONL catalog on the controller",
       }) +
+      externalTaskPackageNote() +
         field("training.harness.profile", "Claude Code profile", "text", {
           full: true,
           required: true,

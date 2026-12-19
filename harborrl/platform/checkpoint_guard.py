@@ -19,6 +19,7 @@ import zipfile
 
 
 _TRACKER = 'latest_checkpointed_iteration.txt'
+_BOUND_SCHEMA = 'harborrl-bound-checkpoint-v1'
 _REQUIRED = {'.metadata', 'common.pt', 'metadata.json'}
 _INVALID = (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError, zipfile.BadZipFile)
 _NO_PROOF = ('missing trusted writer commit. Run python -m harborrl.platform.checkpoint_guard '
@@ -82,6 +83,11 @@ def _proof_paths(path):
     return _safe_path(store / f'{path.name}.json'), _safe_path(store / f'{path.name}.commit')
 
 
+def _bound(manifest):
+    # A damaged bound record must never fall back to ordinary resume or pruning.
+    return 'binding' in manifest or manifest.get('schema_version') == _BOUND_SCHEMA
+
+
 def _validate_manifest(manifest, step):
     if (type(manifest.get('step')) is not int or manifest['step'] < 0 or manifest['step'] != step
             or not isinstance(manifest.get('files'), dict) or not manifest['files'].keys() > _REQUIRED):
@@ -95,7 +101,7 @@ def _validate_manifest(manifest, step):
     return manifest['files']
 
 
-def _expected(path, step, *, allow_legacy=False):
+def _committed_manifest(path, step, *, allow_legacy=False):
     manifest, marker = _proof_paths(path)
     if not marker.is_file():
         if allow_legacy and not manifest.exists():
@@ -106,7 +112,18 @@ def _expected(path, step, *, allow_legacy=False):
     data = manifest.read_bytes()
     if marker.read_bytes() != hashlib.sha256(data).hexdigest().encode('ascii'):
         raise ValueError('checkpoint manifest does not match the commit marker')
-    return _validate_manifest(_json(data), step)
+    record = _json(data)
+    _validate_manifest(record, step)
+    return record
+
+
+def _expected(path, step, *, allow_legacy=False):
+    record = _committed_manifest(path, step, allow_legacy=allow_legacy)
+    if record is None:
+        return None
+    if _bound(record):
+        raise ValueError('bound checkpoint requires restore_checkpoint() with dataset, bundle and backend commit')
+    return record['files']
 
 
 def _check_files(path, expected):
@@ -148,13 +165,18 @@ def _publish(path, data):
         temporary.unlink(missing_ok=True)
 
 
-def commit_checkpoint(root, step, *, expected_files):
+def commit_checkpoint(root, step, *, expected_files, dataset=None, cursor=None, bundle=None, backend_commit=None):
     """Publish a completed save from a trusted writer, before advancing its tracker.
 
     Supply the writer's full name -> {bytes, sha256} map for all planned distcp
     files, .metadata, common.pt and metadata.json after all ranks have finished.
     Never derive this set from a directory listing. Only the writer should have
     write access to .harborrl-commits. Its digest detects damage, not forgery.
+
+    To bind consumption, supply the indexed dataset directory, ShardReader.cursor,
+    the acknowledged bundle directory and a trusted checkpoint_binding.BackendCommit.
+    Binding streams the entire dataset to verify the digest. Bound checkpoints
+    require restore_checkpoint() and block automatic retention.
     """
     manifest = {'step': step, 'files': expected_files}
     expected = _validate_manifest(manifest, step)
@@ -166,11 +188,54 @@ def commit_checkpoint(root, step, *, expected_files):
     if marker.exists():
         raise ValueError(f'checkpoint already committed: {path.name}')
     _check_files(path, expected)
+    if any(value is not None for value in (dataset, cursor, bundle, backend_commit)):
+        from harborrl.platform.checkpoint_binding import verify_binding
+
+        if any(entry.keys() != {'bytes', 'sha256'} for entry in expected.values()):
+            raise ValueError('bound checkpoints accept only bytes and sha256 for each file')
+        manifest['schema_version'] = _BOUND_SCHEMA
+        manifest['binding'], _ = verify_binding(step, dataset=dataset, cursor=cursor, bundle=bundle,
+                                                backend_commit=backend_commit)
     data = json.dumps(manifest, sort_keys=True).encode('utf-8')
+    if target.exists():
+        # A save interrupted before the marker may only retry the same binding.
+        pending = target.read_bytes()
+        if pending != data and (_bound(manifest) or _bound(_json(pending))):
+            raise ValueError('conflicting pending checkpoint binding')
     target.parent.mkdir(exist_ok=True)
     _publish(target, data)
     _publish(marker, hashlib.sha256(data).hexdigest().encode('ascii'))
     return marker
+
+
+def restore_checkpoint(root, *, dataset, bundle, backend_commit):
+    """Verify the tracked bound checkpoint and return its path, step and positioned reader.
+
+    Supply the current dataset and bundle directories and independent backend
+    confirmation. This does not publish receipts, load weights or execute tools.
+    """
+    from harborrl.platform.checkpoint_binding import verify_binding
+
+    try:
+        root = _safe_path(root)
+        step = _latest(root)
+        path = _published(root, step).get(step)
+        if path is None:
+            raise ValueError(f'missing tracked checkpoint {step}')
+        manifest = _committed_manifest(path, step)
+        binding = manifest.get('binding')
+        if manifest.get('schema_version') != _BOUND_SCHEMA or not isinstance(binding, dict):
+            raise ValueError('missing or unsupported checkpoint binding')
+        _check_files(path, manifest['files'])
+        verified, reader = verify_binding(step, dataset=dataset, cursor=binding.get('cursor'), bundle=bundle,
+                                          backend_commit=backend_commit)
+        if binding != verified:
+            raise ValueError('checkpoint binding conflicts with delivery, dataset or backend commit')
+        if _committed_manifest(path, step) != manifest or _latest(root) != step:
+            raise ValueError('checkpoint commit or tracker changed during verification')
+    except _INVALID as error:
+        raise ValueError(f'cannot restore bound checkpoint: {error}') from error
+    return {'step': step, 'path': path, 'reader': reader}
 
 
 def _check_hf(template, step):
@@ -231,7 +296,7 @@ def _inspect(path, step, hf_template=None, *, allow_legacy=False):
 
 
 def complete_checkpoints(root, hf_template=None):
-    """Read-only discovery. Legacy records with verified=False cannot authorize resume or pruning."""
+    """Discover unbound checkpoints. Legacy records cannot authorize resume or pruning."""
     try:
         root = _safe_path(root)
         paths = _published(root, _latest(root))
@@ -326,6 +391,8 @@ def _commit_main():
     args = parser.parse_args(sys.argv[2:])
     try:
         manifest = _json(_safe_path(args.manifest).read_bytes())
+        if _bound(manifest) or manifest.keys() & {'backend_commit', 'cursor', 'dataset', 'bundle'}:
+            raise ValueError('use commit_checkpoint() with the original evidence for bound checkpoints')
         marker = commit_checkpoint(args.checkpoint_root, manifest['step'], expected_files=manifest['files'])
     except _INVALID as error:
         parser.error(f'cannot commit checkpoint: {error}')

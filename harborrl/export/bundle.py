@@ -210,13 +210,11 @@ def read_bundle(path, *, allow_synthetic=False) -> tuple[TrainingBatch, list[lis
     return batch, groups
 
 
-@_safe_errors
-def acknowledge_bundle(path, *, consumer, allow_synthetic=False) -> dict:
-    """Verify on every call and record receipt only, never a training commit."""
+def _expected_receipt(path, consumer, allow_synthetic):
     if not isinstance(consumer, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", consumer):
         raise BundleError("invalid consumer identifier")
     _, _, manifest = _read(path, allow_synthetic)
-    receipt = {
+    return {
         "schema_version": "harborrl-bundle-receipt-v1",
         "bundle_id": manifest["bundle_id"],
         "consumer": consumer,
@@ -225,6 +223,27 @@ def acknowledge_bundle(path, *, consumer, allow_synthetic=False) -> dict:
         "status": "received",
         "training_committed": False,
     }
+
+
+@_safe_errors
+def verify_receipt(path, *, consumer, allow_synthetic=False) -> dict:
+    """Recheck the bundle and match an existing receipt byte for byte, without writing."""
+    receipt = _expected_receipt(path, consumer, allow_synthetic)
+    expected = _record(receipt)
+    try:
+        directory = local_path(Path(path) / "receipts", directory=True)
+        actual = read_bytes(directory / f"{digest(consumer)}.json", len(expected))
+    except FileNotFoundError:
+        raise BundleError("missing bundle receipt for consumer") from None
+    if actual != expected:
+        raise BundleError("conflicting immutable receipt")
+    return receipt
+
+
+@_safe_errors
+def acknowledge_bundle(path, *, consumer, allow_synthetic=False) -> dict:
+    """Verify on every call and record receipt only, never a training commit."""
+    receipt = _expected_receipt(path, consumer, allow_synthetic)
     directory = Path(path) / "receipts"
     directory.mkdir(mode=0o700, exist_ok=True)
     directory = local_path(directory, directory=True)

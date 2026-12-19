@@ -1,5 +1,6 @@
 """Strict native schema 2; local paths resolve relative to the config file."""
 import os
+import posixpath
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -99,6 +100,10 @@ def validate(config, path):
             raise ValueError(f'{section} requires exactly {sorted(fields)}')
     if 'ids' in config['tasks']:
         config['tasks']['ids'] = list(validate_task_ids(config['tasks']['ids']))
+    harbor = config['harbor']
+    transport = harbor.get('runner_transport', 'ssh')
+    if transport not in ('ssh', 'local'):
+        raise ValueError('harbor.runner_transport must be ssh or local')
     for section, key in [('tasks','catalog'), ('harness','profile'), ('harbor','python'),
                          ('model','checkpoint'), ('model','reference'), ('output','root'),
                          ('training','resume')]:
@@ -107,6 +112,9 @@ def validate(config, path):
             continue
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f'{section}.{key} must be a path')
+        # Absolute POSIX interpreter paths belong to the SSH worker, even on a Windows controller.
+        if (section, key) == ('harbor', 'python') and transport == 'ssh' and posixpath.isabs(value):
+            continue
         expanded = Path(value).expanduser()
         absolute = expanded if expanded.is_absolute() else Path(path).parent / expanded
         config[section][key] = str(Path(os.path.abspath(absolute)))
@@ -163,10 +171,6 @@ def validate(config, path):
     for key in ('tokenizer_digest', 'template_digest'):
         if not re.fullmatch(r'[0-9a-f]{64}', g[key]):
             raise ValueError(f'gateway.{key} must be a SHA-256 digest')
-    harbor = config['harbor']
-    transport = harbor.get('runner_transport', 'ssh')
-    if transport not in ('ssh', 'local'):
-        raise ValueError('harbor.runner_transport must be ssh or local')
     environment = harbor.get('environment', {'runtime': 'docker'})
     if not isinstance(environment, dict) or environment.get('runtime') not in ('docker', 'sandbox'):
         raise ValueError('harbor.environment.runtime must be docker or sandbox')

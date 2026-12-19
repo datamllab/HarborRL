@@ -95,6 +95,37 @@ def test_presets_and_legacy_dry_run(preset, answers, tmp_path, capsys):
         assert json.loads(capsys.readouterr().out)["config"]["schema_version"] == 2
 
 
+def test_ssh_runner_python_preserves_posix_path(answers, tmp_path):
+    site = service_answers(answers, "service-ssh")
+    runner = "/opt/Harbor/./bin/python"
+    site["deployment"]["rollout"]["workers"][0]["runner_python"] = runner
+    bundle = build_config_bundle(site, output_directory=tmp_path / "site")
+    training = yaml.safe_load(bundle["files"]["config.yaml"])
+    assert training["harbor"]["python"] == runner
+
+
+@pytest.mark.parametrize("interpreter", [
+    "/opt/harbor/bin/python", "/srv/opt/Harbor/bin/python", r"/opt/Harbor\bin/python",
+])
+def test_ssh_runner_python_mismatch(answers, tmp_path, interpreter):
+    site = service_answers(answers, "service-ssh")
+    site["deployment"]["rollout"]["workers"][0]["runner_python"] = "/opt/Harbor/bin/python"
+    site["training"]["harbor"]["python"] = interpreter
+    with pytest.raises(ValueError, match=r"training\.harbor\.python: Must match .*runner_python"):
+        build_config_bundle(site, output_directory=tmp_path / "site")
+
+
+def test_default_ssh_and_local_runner_paths(tmp_path):
+    from harborrl.config import load_config
+
+    path, _ = native_config(tmp_path)
+    assert load_config(path)["harbor"]["python"] == "/opt/harbor/bin/python"
+    relative = load_config(path, ["harbor.python=venv/bin/python"])
+    assert relative["harbor"]["python"] == str(tmp_path / "venv/bin/python")
+    local = load_config(path, ["harbor.runner_transport=local", "harbor.workers=[]"])
+    assert local["harbor"]["python"] == str(tmp_path / "/opt/harbor/bin/python")
+
+
 def test_local_files_and_remote_ownership(answers, tmp_path):
     for preset in ("embedded-local", "service-ssh"):
         current = answers if preset == "embedded-local" else service_answers(answers, preset)

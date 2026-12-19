@@ -1,4 +1,6 @@
 """Offline checks composed from the authoritative configuration validators."""
+import os
+import posixpath
 from copy import deepcopy
 from pathlib import Path
 
@@ -59,8 +61,9 @@ def cross_checks(training, deployment):
         destinations = [schema.destination(worker["ssh"]) for worker in workers]
         require(harbor["workers"] == destinations, "training.harbor.workers",
                 "Must match deployment worker destinations in order")
-        import os
-        require(os.path.normpath(harbor["python"]) == os.path.normpath(workers[0]["runner_python"]),
+        runner_python = workers[0]["runner_python"]
+        normpath = posixpath.normpath if posixpath.isabs(runner_python) else os.path.normpath
+        require(normpath(harbor["python"]) == normpath(runner_python),
                 "training.harbor.python",
                 "Must match the deployment's first runner_python")
     return checks

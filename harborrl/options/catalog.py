@@ -8,6 +8,7 @@ from harborrl.config import ROOT
 from harborrl.config.native import FIELDS, OPTIONAL
 from harborrl.deployment import schema
 from harborrl.math_registry import MATH_REGISTRY
+from harborrl.tasks.external_providers import discover_providers
 
 from .presets import PRESETS
 
@@ -164,6 +165,7 @@ def build_catalog():
         "models": [_describe(s, ("preset_prefix", "serving_backend", "tool_protocol", "gateway_protocols", "training_backend_contracts")) for s in registry.models.items()],
         "algorithms": [_describe(s, ("training_backend_contracts", "minimum_group_size", "requires_audited_raw_logprobs", "reduction")) for s in registry.algorithms.items()],
         "task_providers": [_describe(s, ("execution_backends", "task_format")) for s in registry.tasks.items()],
+        "external_providers": discover_providers(),
         "harnesses": [_describe(s, ("request_protocol", "tool_protocol", "harbor_versions")) for s in registry.harnesses.items()],
         "datasets": datasets, "deployment_presets": deepcopy(list(PRESETS)),
         "fields": {"training": training, "deployment": deployment},

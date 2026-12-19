@@ -24,14 +24,19 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urljoin
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from urllib.error import HTTPError, URLError
 
-from harborrl.deployment.hub_protocol import MAX_WAIT_S, ROLLOUT_CANCELLED, RolloutCancelled, wait_seconds
+from harborrl.deployment.hub_protocol import (
+    MAX_WAIT_S, ROLLOUT_CANCELLED, RolloutCancelled, hub_opener, wait_seconds,
+)
+from harborrl.tasks.locks import strict_json
+
+urlopen = hub_opener().open
 
 # Exponential backoff parameters
 INITIAL_BACKOFF = 1.0
@@ -51,7 +56,7 @@ class PullerConfig:
     hub_url: str
     node_id: str
     node_type: str  # 'gpu' or 'rollout'
-    token: str
+    token: str = field(repr=False)
     working_dir: str = None
     log_dir: str = None
     # rollout pullers need somewhere to send model traffic; the hub holds no
@@ -64,12 +69,13 @@ class PullerConfig:
     gateway_host: str = None
     pull_wait_s: float = 0
     watch_cancel: bool = False
+    deployment_file: str | None = None
 
     def __post_init__(self):
         self.pull_wait_s = wait_seconds(self.pull_wait_s)
 
 
-class HubClientError(Exception):
+class HubClientError(RuntimeError):
     """Base exception for hub client errors."""
 
 
@@ -77,7 +83,8 @@ class TaskExecutionError(HubClientError):
     """Raised when task execution fails."""
 
 
-def _http_request(url, data=None, *, token=None, timeout=30, method=None, headers=None):
+def _http_request(url, data=None, *, token=None, timeout=30, method=None, headers=None,
+                  expected_status=200):
     """Make an HTTP request carrying exactly one authentication header."""
     hdrs = {'Content-Type': 'application/json'}
     if headers:
@@ -91,21 +98,18 @@ def _http_request(url, data=None, *, token=None, timeout=30, method=None, header
 
     try:
         with urlopen(req, timeout=timeout) as response:
-            content = response.read().decode('utf-8')
-            return json.loads(content) if content else {}
+            if response.status == 204 and req.get_method() == 'GET' and expected_status == 200:
+                return {}
+            if response.status != expected_status:
+                raise HubClientError(f'unexpected Hub HTTP {response.status}')
+            result = strict_json(response.read().decode('utf-8'))
+            if not isinstance(result, dict):
+                raise HubClientError('invalid Hub response')
+            return result
     except HTTPError as exc:
-        if exc.code == 204:
-            return {}
-        error_body = exc.read().decode('utf-8', errors='replace')
-        try:
-            error_data = json.loads(error_body)
-            message = error_data.get('error', error_body) if isinstance(error_data, dict) else error_body
-        except json.JSONDecodeError:
-            message = error_body
-        raise HubClientError(f"HTTP {exc.code}: {message}") from exc
-    except URLError as exc:
-        raise HubClientError(f"Network error: {exc.reason}") from exc
-    except (HTTPException, OSError, ValueError) as exc:
+        exc.close()
+        raise HubClientError(f'Hub HTTP {exc.code}') from exc
+    except (URLError, HTTPException, OSError, ValueError) as exc:
         raise HubClientError('incomplete Hub response') from exc
 
 
@@ -199,6 +203,20 @@ class GpuPuller(BasePuller):
         super().__init__(config)
         if config.node_type != 'gpu':
             raise ValueError("GpuPuller requires node_type='gpu'")
+        if config.deployment_file:
+            from harborrl.deployment.schema import load_deployment
+
+            self._check_identity(load_deployment(config.deployment_file)[0])
+
+    def _check_identity(self, deployment):
+        from harborrl.deployment.hub_dispatch import read_hub_token
+
+        manager, gpu = deployment['manager'], deployment['gpu_target']
+        if (manager['mode'] != 'hub' or gpu['transport'] != 'http_pull'
+                or gpu['id'] != self.config.node_id or manager['hub_url'] != self.config.hub_url.rstrip('/')
+                or (self.config.source_dir and self.config.source_dir != gpu['source_dir'])
+                or read_hub_token(manager) != self.config.token):
+            raise ValueError('Hub deployment conflicts with this GPU puller')
 
     def _pull_task(self):
         """GET /pull/gpu_task with the X-GPU-ID header."""
@@ -229,48 +247,49 @@ class GpuPuller(BasePuller):
             'status': status,
         }
         try:
-            _http_request(url, payload, token=self.config.token,
-                          timeout=STATUS_REPORT_TIMEOUT, method='POST')
+            ack = _http_request(url, payload, token=self.config.token,
+                                timeout=STATUS_REPORT_TIMEOUT, method='POST')
+            if ack.get('task_id') != task_id or ack.get('acknowledged') is not True:
+                raise HubClientError('GPU report not acknowledged')
         except HubClientError as exc:
             print(f"[GPU] Status report failed: {exc}", flush=True)
 
     def _execute_task(self, task):
-        """Execute one training task on this GPU node."""
-        task_id = task['task_id']
-        run_id = task.get('run_id')
-        print(f"[GPU] Starting training task: {task_id} (run: {run_id})", flush=True)
+        """Launch only the native dispatcher from this puller's trusted deployment."""
+        from harborrl.deployment.hub_dispatch import HubAssignment, checked_plan
+        from harborrl.deployment.hub_protocol import GPU_TASK_ID
+        from harborrl.trajectories.native import encode, publish
+
+        task_id = task.get('task_id')
+        if not isinstance(task_id, str) or not GPU_TASK_ID.fullmatch(task_id):
+            raise TaskExecutionError('invalid Hub GPU task_id')
 
         with self.task_lock:
             self.current_task = task_id
 
         try:
-            deployment = task.get('deployment') or {}
-            plan = task.get('plan') or {}
-            gpu_target = deployment.get('gpu_target') or {}
+            if set(task) != {'run_id', 'task_id', 'plan', 'deployment'} or not self.config.deployment_file:
+                raise ValueError('expected a Hub GPU assignment and a local --deployment FILE')
+            assignment = HubAssignment(task['run_id'], task_id, Path(self.config.deployment_file).resolve())
+            plan, deployment = checked_plan(task['plan'], assignment.deployment_file)
+            if encode(task['deployment']) != encode(deployment):
+                raise ValueError('task deployment differs from the worker deployment')
+            self._check_identity(deployment)
+            gpu = deployment['gpu_target']
+            if os.environ.get('RUN_ID', assignment.run_id) != assignment.run_id:
+                raise ValueError('RUN_ID conflicts with this Hub assignment')
 
-            working_dir = Path(self.config.working_dir or '/tmp') / f'task-{task_id}'
-            working_dir.mkdir(parents=True, exist_ok=True)
-            deployment_file = working_dir / 'deployment.json'
+            working_dir = Path(self.config.working_dir or '/tmp').resolve() / f'task-{task_id}'
+            working_dir.mkdir(mode=0o700, parents=True)
             plan_file = working_dir / 'plan.json'
-            deployment_file.write_text(json.dumps(deployment, indent=2))
-            plan_file.write_text(json.dumps(plan, indent=2))
-
-            env = os.environ.copy()
-            if task.get('environment'):
-                env.update(task['environment'])
-            env['HARBORRL_DEPLOYMENT_FILE'] = str(deployment_file)
-            env['HARBORRL_PLAN_FILE'] = str(plan_file)
-
-            train_python = gpu_target.get('train_python') or sys.executable
-            source_dir = gpu_target.get('source_dir') or self.config.source_dir or os.getcwd()
-            train_module = task.get('train_module', 'harborrl.platform.native_train')
-
-            cmd = [train_python, '-m', train_module, str(plan_file)]
-            print(f"[GPU] Executing: {' '.join(cmd)}", flush=True)
-            print(f"[GPU] Working directory: {source_dir}", flush=True)
+            publish(plan_file, plan)
+            env = dict(os.environ, RUN_ID=assignment.run_id)
+            cmd = [gpu['train_python'], '-m', 'harborrl.platform.native_train', str(plan_file),
+                   '--hub-worker', assignment.run_id, task_id, str(assignment.deployment_file)]
+            print(f'[GPU] Starting training task: {task_id} (run: {assignment.run_id})', flush=True)
 
             returncode = self._stream_process(
-                cmd, cwd=source_dir, env=env, task_id=task_id, label='GPU')
+                cmd, cwd=gpu['source_dir'], env=env, task_id=task_id, label='GPU')
 
             if returncode == 0:
                 print(f"[GPU] Task completed successfully: {task_id}", flush=True)
@@ -280,9 +299,9 @@ class GpuPuller(BasePuller):
                 self._report(task_id, success=False,
                              error=f'Training exited with code {returncode}')
         except Exception as exc:  # noqa: BLE001 - report every failure to the hub
-            print(f"[GPU] Task execution error: {exc}", flush=True)
-            self._report(task_id, success=False, error=str(exc))
-            raise TaskExecutionError(f"Training task failed: {exc}") from exc
+            message = f'GPU task rejected or failed ({type(exc).__name__})'
+            self._report(task_id, success=False, error=message)
+            raise TaskExecutionError(message) from exc
         finally:
             with self.task_lock:
                 self.current_task = None
@@ -547,6 +566,7 @@ def main():
                         help='Node type: gpu or rollout')
     parser.add_argument('--token-file', required=True,
                         help='Path to hub authentication token file')
+    parser.add_argument('--deployment', help='Trusted shared deployment YAML for the GPU puller')
     parser.add_argument('--working-dir',
                         help='Working directory for task execution')
     parser.add_argument('--log-dir',
@@ -575,6 +595,8 @@ def main():
     parser.add_argument('--max-inflight-inference', type=int,
                         help='Generation calls across all slots (default: slot count for multi-slot)')
     args = parser.parse_args()
+    if args.node_type == 'gpu' and not args.deployment:
+        parser.error('--node-type gpu requires --deployment FILE')
     if args.pull_wait_s and args.node_type != 'rollout':
         parser.error('--pull-wait-s requires --node-type rollout')
     if args.watch_cancel and (args.node_type != 'rollout' or not args.profile):
@@ -612,6 +634,7 @@ def main():
         gateway_host=args.gateway_host,
         pull_wait_s=args.pull_wait_s,
         watch_cancel=args.watch_cancel,
+        deployment_file=args.deployment,
     )
 
     if args.node_type == 'gpu':

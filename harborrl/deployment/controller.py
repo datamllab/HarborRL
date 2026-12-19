@@ -23,6 +23,9 @@ from urllib.parse import urlsplit
 
 from harborrl.config import ROOT
 from harborrl.deployment import provision, remote
+from harborrl.deployment.hub_client import HubClientError, _http_request
+from harborrl.deployment.hub_dispatch import checked_plan, read_hub_token, rollout_environment
+from harborrl.deployment.hub_protocol import HUB_SCHEMA, RUN_ID
 from harborrl.deployment.preflight import gpu_checks
 from harborrl.deployment.schema import destination
 from harborrl.deployment.training_target import SshTrainingTarget
@@ -34,7 +37,7 @@ from harborrl.platform.evidence import (
     run_environment,
 )
 from harborrl.rollout.service import RolloutService, make_control_server
-from harborrl.trajectories.native import publish
+from harborrl.trajectories.native import digest, encode, publish
 
 TOKEN_MODE = 0o600
 
@@ -272,99 +275,59 @@ def _runtime_factory(deployment, environment, *, concurrency_limit, group_size, 
     return factory
 
 
+def check_hub_readiness(deployment, *, token=None):
+    """Confirm the authenticated manager and requested pool before submitting."""
+    manager = deployment['manager']
+    status = _http_request(manager['hub_url'] + '/hub/status', token=token or read_hub_token(manager),
+                           timeout=deployment['connectivity']['http_timeout_s'])
+    if (status.get('schema_version') != HUB_SCHEMA or status.get('manager_id') != manager['id']
+            or status.get('token_required') is not True or not isinstance(status.get('gpu_ids'), list)
+            or deployment['gpu_target']['id'] not in status['gpu_ids']):
+        raise RuntimeError('Hub status does not confirm the configured manager and GPU')
+    return {'hub_reachable': True, 'hub_url': manager['hub_url'], 'hub_status': status}
 
 
-def check_hub_readiness(deployment):
-    """Preflight check: verify hub manager is reachable and healthy."""
-    import requests
-    
-    manager = deployment["manager"]
-    hub_url = manager.get("hub_url")
-    timeout = deployment["connectivity"]["http_timeout_s"]
-    
-    if not hub_url:
-        raise RuntimeError("hub mode requires manager.hub_url")
-    
-    token_file = manager.get("run_token_file")
-    hub_token = ""
-    if token_file:
-        try:
-            hub_token = open(token_file).read().strip()
-        except OSError as exc:
-            raise RuntimeError(f"hub mode cannot read manager.run_token_file {token_file}: {exc}")
+def check_hub_assignment(plan, deployment, assignment):
+    """Fence stale, cancelled and mismatched GPU leases before local execution."""
+    manager = deployment['manager']
+    status = _http_request(f"{manager['hub_url']}/hub/runs/{assignment.run_id}",
+                           token=read_hub_token(manager), timeout=deployment['connectivity']['http_timeout_s'])
+    if (status.get('schema_version') != HUB_SCHEMA or status.get('run_id') != assignment.run_id
+            or status.get('status') != 'running' or status.get('cancelled')
+            or status.get('gpu_task_id') != assignment.task_id
+            or status.get('gpu_id') != deployment['gpu_target']['id'] or status.get('plan_digest') != digest(plan)):
+        raise RuntimeError('Hub did not confirm an active assignment for this plan and GPU')
 
+
+def dispatch_hub(plan, deployment):
+    """Submit one checked plan. An ambiguous acknowledgement must never trigger a retry."""
+    plan, frozen = checked_plan(plan, plan['deployment']['source'])
+    if encode(deployment) != encode(frozen):
+        raise ValueError('Hub submission deployment differs from the plan')
+    rollout_environment(plan, frozen)
+    manager = frozen['manager']
+    hub_url = manager['hub_url']
+    token = read_hub_token(manager)
+    check_hub_readiness(frozen, token=token)
     try:
-        response = requests.get(
-            f"{hub_url}/hub/status",
-            timeout=timeout,
-            headers={"X-Api-Key": hub_token},
-        )
-        response.raise_for_status()
-        status = response.json()
-
-        # The hub server identifies itself with schema_version, not a
-        # service field; keep the check loose so both spellings pass.
-        identity = status.get("service") or status.get("schema_version")
-        if not str(identity or "").startswith("harborrl-hub"):
-            raise RuntimeError(f"Unexpected service at {hub_url}: {status}")
-        
-        return {
-            "hub_reachable": True,
-            "hub_url": hub_url,
-            "hub_status": status,
-        }
-    except requests.exceptions.RequestException as e:
-        raise RuntimeError(f"Hub manager not reachable at {hub_url}: {e}")
-
-
-def dispatch_hub(plan, deployment, *, checks):
-    """Hub mode: submit job to long-running manager, return immediately.
-    
-    In hub mode, the manager is a persistent daemon that accepts multiple
-    training runs. This function submits the run to the hub HTTP API
-    and returns control immediately rather than waiting for completion.
-    """
-    import requests
-    
-    manager = deployment["manager"]
-    hub_url = manager.get("hub_url")
-    
-    if not hub_url:
-        raise RuntimeError("hub mode requires manager.hub_url to be configured")
-    
-    try:
-        token_file = manager.get("run_token_file")
-        hub_token = open(token_file).read().strip() if token_file else ""
-        response = requests.post(
-            f"{hub_url}/hub/runs",
-            json={"plan": plan, "deployment": deployment},
-            timeout=deployment["connectivity"]["http_timeout_s"],
-            headers={"Content-Type": "application/json", "X-Api-Key": hub_token},
-        )
-        response.raise_for_status()
-        result = response.json()
-        
-        run_id = result.get("run_id")
-        status_url = f"{hub_url}/hub/runs/{run_id}"
-        
-        print(json.dumps({
-            "mode": "hub",
-            "status": "submitted",
-            "run_id": run_id,
-            "status_url": status_url,
-            "hub_url": hub_url,
-        }), file=sys.stderr)
-        
-        return 0  # Success - job submitted
-        
-    except requests.exceptions.RequestException as e:
-        raise RuntimeError(f"Failed to submit run to hub at {hub_url}: {e}")
+        result = _http_request(hub_url + '/hub/runs', {'plan': plan, 'deployment': frozen},
+                               timeout=frozen['connectivity']['http_timeout_s'], token=token,
+                               method='POST', expected_status=201)
+    except HubClientError as exc:
+        raise RuntimeError(f'Hub submission outcome unknown ({exc}). Check the manager before retrying.') from exc
+    run_id = result.get('run_id')
+    if (result.get('schema_version') != HUB_SCHEMA or result.get('status') != 'submitted' or 'error' in result
+            or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id)):
+        raise RuntimeError('Hub submission outcome unknown. Check the manager before retrying.')
+    print(json.dumps({'mode': 'hub', 'status': 'submitted', 'run_id': run_id,
+                      'status_url': f'{hub_url}/hub/runs/{run_id}', 'hub_url': hub_url}))
+    return 0
 
 
 def dispatch_service(plan, deployment, *, checks):
     manager, gpu, storage = deployment["manager"], deployment["gpu_target"], deployment["storage"]
     if manager.get("mode") == "hub":
-        return dispatch_hub(plan, deployment, checks=checks)
+        raise ValueError('Hub submission requires --submit-hub')
     config = plan["config"]
     root = new_run_root(storage["run_root"])
     root.mkdir(parents=True, mode=0o700)

@@ -104,7 +104,7 @@ def _local_runner():
     return run, test
 
 
-def gpu_checks(plan, deployment):
+def gpu_checks(plan, deployment, *, hub_worker=False):
     """Probes that need a live GPU machine; the dispatcher reruns them.
 
     Plan-time preflight cannot probe a machine that provisioning has not
@@ -115,6 +115,9 @@ def gpu_checks(plan, deployment):
     config = plan["config"]
     machine = gpu["id"]
     checks = []
+    if gpu['transport'] == 'http_pull' and not hub_worker:
+        return [_check('gpu_target', machine, 'gpu_target.assignment', False,
+                       'http_pull GPU probes require an assigned Hub worker')]
     if gpu["transport"] == "ssh" and gpu.get("ssh") is None:
         # A provisioned target has no machine until the dispatch obtains one:
         # probing here would test nothing, and a green check would be a lie.
@@ -306,7 +309,7 @@ def _control_loop_checks(deployment):
     return checks
 
 
-def preflight(plan, deployment, *, live=True):
+def preflight(plan, deployment, *, live=True, hub_worker=False):
     """Run every deployment layer; remote probes are skipped when live=False."""
     conflicts = [_check("deployment", deployment["manager"]["id"], path, False, message)
                  for path, message in training_conflicts(plan["config"], deployment)]
@@ -317,7 +320,7 @@ def preflight(plan, deployment, *, live=True):
                        True, "dry-run: parsed and validated, remote probes skipped")]
     checks = []
     checks.extend(_manager_checks(deployment))
-    checks.extend(gpu_checks(plan, deployment))
+    checks.extend(gpu_checks(plan, deployment, hub_worker=hub_worker))
     if deployment["rollout"]["provider"] == "ssh_docker":
         checks.extend(_worker_checks(plan, deployment))
     checks.extend(_control_loop_checks(deployment))

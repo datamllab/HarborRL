@@ -86,12 +86,16 @@ def main(argv=None):
     parser.add_argument("config_path", nargs="?", help="YAML configuration file")
     parser.add_argument("--config", dest="config_option", help="YAML configuration file")
     parser.add_argument("--deployment", help="deployment YAML describing the manager, GPU target and rollout workers")
+    parser.add_argument("--submit-hub", action="store_true",
+                        help="submit one native training run to the Hub named by --deployment")
     parser.add_argument("--set", action="append", default=[])
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     from harborrl.config import launch_plan, load_config
     from harborrl.deployment import schema
 
+    if args.submit_hub and (args.command != "train" or not args.deployment):
+        parser.error("--submit-hub requires train and an explicit --deployment FILE")
     if args.config_path and args.config_option:
         parser.error(
             "specify the configuration file either positionally or with --config, not both"
@@ -132,6 +136,8 @@ def main(argv=None):
                 if args.alg != algorithm:
                     parser.error(f"unsupported algorithm: {args.alg}. This backend requires -alg {algorithm}")
         deployment, deployment_source = schema.load_deployment(args.deployment)
+        if args.submit_hub and deployment["manager"]["mode"] != "hub":
+            parser.error("--submit-hub requires manager.mode=hub")
         if deployment_source == "embedded-local":
             deployment = schema.embedded_for_training(config)
         conflicts = [message for _, message in schema.training_conflicts(config, deployment)]
@@ -148,7 +154,7 @@ def main(argv=None):
         return 0
     from harborrl.platform.native_train import dispatch
 
-    return dispatch(plan, doctor_only=args.command == "doctor")
+    return dispatch(plan, doctor_only=args.command == "doctor", submit_hub=args.submit_hub)
 
 
 if __name__ == "__main__":

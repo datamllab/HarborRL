@@ -23,10 +23,10 @@ def _deployment(plan):
     return (plan.get("deployment") or {}).get("config")
 
 
-def doctor(plan):
+def doctor(plan, *, hub_worker=False):
     if plan['config']['execution']['backend'] == 'text_math':
         return _math_doctor(plan)
-    return _doctor(plan)
+    return _doctor(plan, hub_worker=hub_worker)
 
 
 def _math_doctor(plan):
@@ -81,7 +81,7 @@ def _gpu_budget(required):
             "detail": f"{count} visible GPUs, deployment.num_gpus={required}"}
 
 
-def _doctor(plan, *, math_only=False):
+def _doctor(plan, *, math_only=False, hub_worker=False):
     config = plan["config"]
     checks = []
     deployment = _deployment(plan)
@@ -89,13 +89,15 @@ def _doctor(plan, *, math_only=False):
     # explicit deployment file activates the topology layers.
     explicit = deployment is not None and plan.get("deployment", {}).get(
         "source", "embedded-local") != "embedded-local"
-    local_gpu = deployment is None or deployment["gpu_target"]["transport"] == "local"
+    local_gpu = hub_worker or deployment is None or deployment["gpu_target"]["transport"] == "local"
     legacy_workers = (not explicit) or deployment["rollout"]["provider"] in (
         "embedded", "sandbox", "hub_pull")
 
     if explicit:
         from harborrl.deployment.preflight import preflight as deployment_preflight
-        checks.extend(deployment_preflight(plan, deployment, live=True))
+        if deployment['manager']['mode'] == 'hub' and not hub_worker:
+            return deployment_preflight(plan, deployment, live=False)
+        checks.extend(deployment_preflight(plan, deployment, live=True, hub_worker=hub_worker))
         if not local_gpu:
             checks.append({
                 "role": "gpu_target", "machine": deployment["gpu_target"]["id"],

@@ -17,7 +17,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib import request, error
 
-from harborrl.deployment.hub_protocol import MAX_BATCH_SIZE, wait_seconds
+from harborrl.deployment.hub_protocol import MAX_BATCH_SIZE, hub_opener, wait_seconds
 from harborrl.trajectories.native import RewardProfile, encode
 
 
@@ -37,7 +37,7 @@ class HubRolloutClient:
         self.token = token
         self.timeout = timeout
         self.poll_interval = poll_interval
-        self.opener = opener or request.build_opener(request.ProxyHandler({}))
+        self.opener = opener or hub_opener()
         self.deadline = None
         self.wait_s = wait_seconds(wait_s)
         if type(submit_batch_size) is not int or not 1 <= submit_batch_size <= MAX_BATCH_SIZE:
@@ -63,6 +63,9 @@ class HubRolloutClient:
             with self.opener.open(req, timeout=self._timeout()) as response:
                 return json.load(response)
         except error.HTTPError as exc:
+            if self.token:
+                exc.close()
+                raise HubRolloutError(f'{method} {path}: HTTP {exc.code}', status=exc.code) from exc
             try:
                 payload = json.load(exc)
             except (ValueError, OSError):

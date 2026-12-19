@@ -26,12 +26,11 @@ from typing import Dict, List, Optional
 from urllib.parse import parse_qs, urlsplit
 
 from harborrl.deployment.hub_journal import HubJournal, records
-from harborrl.deployment.hub_protocol import MAX_BATCH_SIZE, wait_seconds
+from harborrl.deployment.hub_protocol import HUB_SCHEMA, MAX_BATCH_SIZE, wait_seconds
 from harborrl.trajectories.native import digest
 
 MAX_WAITERS = 128
 UNKNOWN_OUTCOME = 'outcome unknown after Hub restart, replay blocked pending reconciliation'
-HUB_SCHEMA = "harborrl-hub-service-v1"
 
 
 class HubError(Exception):
@@ -116,6 +115,7 @@ class RunInfo:
     status: str = "pending"  # pending | scheduled | running | completed | failed
     cancelled: bool = False
     gpu_task_id: Optional[str] = None
+    target_id: Optional[str] = None
     rollout_tasks: List[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     scheduled_at: Optional[float] = None
@@ -289,14 +289,11 @@ class HubManager:
                 if running >= self.max_concurrent_runs:
                     break
 
-                # Find idle GPU
-                idle_gpu = next(
-                    (g for g in self.gpu_pool.values() if g.status == "idle"),
-                    None
-                )
-
+                # A managed plan names the only node allowed to claim it.
+                idle_gpu = next((gpu for gpu in self.gpu_pool.values()
+                                 if gpu.status == 'idle' and run_info.target_id in (None, gpu.id)), None)
                 if idle_gpu is None:
-                    break  # No GPU available
+                    continue
 
                 # Create GPU task
                 task_id = f"gpu_{secrets.token_hex(8)}"
@@ -321,6 +318,23 @@ class HubManager:
     def submit_run(self, plan: dict, deployment: dict, *, token: str) -> dict:
         """Submit a new training run to the hub."""
         self._authenticate(token)
+        target_id = None
+        if not isinstance(plan, dict) or not isinstance(deployment, dict):
+            raise HubError(400, 'invalid_request', 'expected a plan and deployment')
+        manager = deployment.get('manager', {})
+        if manager.get('mode') == 'hub' or plan.get('deployment', {}).get('mode') == 'hub':
+            target = deployment.get('gpu_target', {})
+            target_id = target.get('id')
+            gpu = self.gpu_pool.get(target_id)
+            if (self.hub_token is None or not gpu or manager.get('mode') != 'hub'
+                    or deployment.get('storage', {}).get('run_root') != str(self.run_root)
+                    or manager.get('id') != self.hub_config.get('id')
+                    or manager.get('hub_url') != self.hub_config.get('hub_url', '').rstrip('/')
+                    or target.get('transport') != 'http_pull' or target.get('source_dir') != gpu.source_dir
+                    or target.get('train_python') != gpu.train_python or target.get('expected_gpus') != gpu.expected_gpus
+                    or plan.get('deployment', {}).get('config') != deployment
+                    or plan.get('native_tasks', {}).get('deployment_digest') != digest(deployment)):
+                raise HubError(400, 'invalid_request', 'Hub deployment or GPU target mismatch')
 
         with self.lock:
             if not self.scheduler_running:
@@ -334,9 +348,7 @@ class HubManager:
 
             # Create run info
             run_info = RunInfo(
-                run_id=run_id,
-                plan=plan,
-                deployment=deployment
+                run_id=run_id, plan=deepcopy(plan), deployment=deepcopy(deployment), target_id=target_id
             )
             self._event('run', run_id=run_id, created_at=run_info.created_at)
             self.runs[run_id] = run_info
@@ -378,6 +390,9 @@ class HubManager:
                 result["error"] = run_info.error
             if run_info.gpu_task_id:
                 result["gpu_task_id"] = run_info.gpu_task_id
+                if run_info.status == 'running':
+                    result['gpu_id'] = self.gpu_tasks[run_info.gpu_task_id].gpu_id
+                    result['plan_digest'] = digest(run_info.plan)
 
             return result
 
@@ -449,6 +464,9 @@ class HubManager:
 
             return {
                 "schema_version": HUB_SCHEMA,
+                "manager_id": self.hub_config.get('id'),
+                "token_required": self.hub_token is not None,
+                "gpu_ids": list(self.gpu_pool),
                 "gpu_pool": gpu_status,
                 "runs": run_status,
                 "max_concurrent_runs": self.max_concurrent_runs,
@@ -468,7 +486,7 @@ class HubManager:
             gpu.status = 'busy'
             self.runs[task.run_id].status = 'running'
             return {'task_id': task.task_id, 'run_id': task.run_id,
-                    'plan': task.plan, 'deployment': task.deployment}
+                    'plan': deepcopy(task.plan), 'deployment': deepcopy(task.deployment)}
 
     def report_gpu_status(self, gpu_id: str, task_id: str, status: dict) -> dict:
         """GPU worker reports task completion or failure."""
@@ -688,8 +706,8 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
             print("HUB %s %s %s" % (self.command, self.path, fmt % args if args else ""),
                   flush=True)
 
-        def _parse_token(self):
-            """Extract authentication token from headers."""
+        def _authenticated_token(self):
+            """Authenticate before parsing request data, waiting or changing leases."""
             # Accept either spelling; the clients only ever send one, but a
             # proxy that adds Authorization must not turn a good request into
             # a 401. X-Api-Key wins when both appear.
@@ -698,6 +716,7 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
                 auth = self.headers.get("Authorization", "")
                 if auth.startswith("Bearer "):
                     token = auth[7:]
+            hub_manager._authenticate(token)
             return token
 
         def _read_json_body(self):
@@ -720,8 +739,8 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
 
         def do_GET(self):
             try:
+                token = self._authenticated_token()
                 path = urlsplit(self.path).path
-                token = self._parse_token()
 
                 if path == "/hub/status":
                     result = hub_manager.hub_status(token=token)
@@ -740,7 +759,6 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
                     return self.reply(200, task)
 
                 elif path == '/hub/rollout_tasks/capabilities':
-                    hub_manager._authenticate(token)
                     return self.reply(200, {'max_batch_size': MAX_BATCH_SIZE})
 
                 elif path == "/pull/rollout_task":
@@ -768,8 +786,8 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
 
         def do_POST(self):
             try:
+                token = self._authenticated_token()
                 path = urlsplit(self.path).path
-                token = self._parse_token()
 
                 if path == "/hub/runs":
                     body = self._read_json_body()
@@ -810,7 +828,6 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
                     return self.reply(200, result)
 
                 elif path == '/hub/rollout_tasks/batch':
-                    hub_manager._authenticate(token)
                     body = self._read_json_body()
                     tasks = hub_manager.submit_rollout_tasks(body.get('run_id'), body.get('requests'))
                     return self.reply(201, {'tasks': tasks})
@@ -839,8 +856,8 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
 
         def do_DELETE(self):
             try:
+                token = self._authenticated_token()
                 path = urlsplit(self.path).path
-                token = self._parse_token()
 
                 if path.startswith("/hub/runs/"):
                     run_id = path.split("/")[-1]

@@ -13,8 +13,9 @@ from harborrl.trajectories.native import digest
 class BackendCommit:
     """Independent trainer confirmation supplied at both save and recovery.
 
-    Obtain this from the trusted backend after durable consumption. Use public,
-    opaque identifiers. A bundle receipt alone cannot establish this record.
+    Obtain the entire record, including the canonical next-row cursor, from
+    the trusted backend after durable consumption. Use public, opaque identifiers.
+    A bundle receipt alone cannot establish this record.
     """
 
     step: int
@@ -25,6 +26,7 @@ class BackendCommit:
     bundle_id: str
     consumer: str
     dataset_digest: str
+    cursor: str
 
 
 def verify_binding(step, *, dataset, cursor, bundle, backend_commit):
@@ -47,6 +49,9 @@ def verify_binding(step, *, dataset, cursor, bundle, backend_commit):
     reader = ShardReader(dataset, cursor=cursor)
     if reader.digest != commit.dataset_digest:
         raise ValueError("backend dataset digest mismatch")
+    if (type(commit.cursor) is not str or type(cursor) is not str
+            or commit.cursor != cursor or cursor != reader.cursor):
+        raise ValueError("backend cursor must match the exact checkpoint cursor")
     # Opening a reader verifies the index only. Check even skipped shards and
     # the end-of-data case without advancing the reader returned to the caller.
     checksum = hashlib.sha256()
@@ -64,5 +69,5 @@ def verify_binding(step, *, dataset, cursor, bundle, backend_commit):
         "consumer": receipt["consumer"],
         "receipt_digest": digest(receipt),
         "dataset_digest": reader.digest,
-        "cursor": reader.cursor,
+        "cursor": commit.cursor,
     }, reader

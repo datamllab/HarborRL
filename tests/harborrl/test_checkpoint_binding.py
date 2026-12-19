@@ -1,5 +1,5 @@
 """Offline checkpoint recovery with independent trainer and delivery evidence."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 import sys
@@ -23,7 +23,8 @@ def save(tmp_path):
     source = tmp_path / "rows.jsonl"
     source.write_bytes(b'{"input":"first"}\n{"input":"second"}\n')
     dataset = tmp_path / "index"
-    index_dataset(source, dataset, source="example", license="MIT", shard_rows=1)
+    info = index_dataset(source, dataset, source="example", license="MIT", shard_rows=1)
+    dataset_digest = info["dataset_digest"]
     reader = ShardReader(dataset)
     next(reader)
     bundle = tmp_path / "bundle"
@@ -31,7 +32,7 @@ def save(tmp_path):
     acknowledge_bundle(bundle, consumer="loader")
     commit = BackendCommit(step=1, status="committed", trainer_id="trainer", commit_id="update-1",
                            consumption_id="item-1", bundle_id=manifest["bundle_id"], consumer="loader",
-                           dataset_digest=reader.digest)
+                           dataset_digest=dataset_digest, cursor=f"{dataset_digest}:1")
     root = tmp_path / "checkpoints"
     checkpoint(root, 0)
     path = root / "iter_0000001"
@@ -54,8 +55,11 @@ def snapshot(root):
 @pytest.mark.parametrize("at_end", [False, True])
 def test_portable_read_only_recovery_and_repeat(tmp_path, save, at_end):
     root, reader, evidence = save
+    commit = evidence["backend_commit"]
     if at_end:
         next(reader)
+        commit = replace(commit, commit_id="update-2", consumption_id="item-2", cursor=f"{commit.dataset_digest}:2")
+        evidence["backend_commit"] = commit
     marker = publish(*save)
     raw = marker.with_suffix(".json").read_bytes()
     assert marker.read_text() == hashlib.sha256(raw).hexdigest()
@@ -63,9 +67,10 @@ def test_portable_read_only_recovery_and_repeat(tmp_path, save, at_end):
     receipt = verify_receipt(evidence["bundle"], consumer="loader")
     assert receipt["training_committed"] is False
     assert record["files"] == expected_files(1) and record["step"] == 1
-    assert record["binding"] == dict(trainer_id="trainer", backend_commit_id="update-1", consumption_id="item-1",
-                                     status="committed", bundle_id=receipt["bundle_id"], consumer="loader",
-                                     receipt_digest=digest(receipt), dataset_digest=reader.digest, cursor=reader.cursor)
+    assert record["binding"] == dict(trainer_id="trainer", backend_commit_id=commit.commit_id,
+                                     consumption_id=commit.consumption_id, status="committed",
+                                     bundle_id=receipt["bundle_id"], consumer="loader", receipt_digest=digest(receipt),
+                                     dataset_digest=reader.digest, cursor=commit.cursor)
     for key in ("dataset", "bundle"):
         evidence[key] = evidence[key].rename(tmp_path / f"moved-{key}")
     root = root.rename(tmp_path / "moved-checkpoints")
@@ -78,6 +83,34 @@ def test_portable_read_only_recovery_and_repeat(tmp_path, save, at_end):
     with pytest.raises(ValueError, match="already committed"):
         publish(root, reader, evidence)
     assert snapshot(tmp_path) == before
+
+
+def test_save_rejects_reader_past_the_confirmed_position(save):
+    root, reader, evidence = save
+    fields = asdict(evidence["backend_commit"])
+    del fields["cursor"]
+    with pytest.raises(TypeError, match="cursor"):
+        BackendCommit(**fields)
+    before = snapshot(root)
+    next(reader)
+    assert reader.done
+    with pytest.raises(ValueError, match="backend cursor"):
+        publish(*save)
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("variant", ["missing", "offset", "uppercase", "padded"])
+def test_only_the_exact_backend_cursor_can_save_or_restore(save, variant):
+    root, reader, evidence = save
+    commit = evidence["backend_commit"]
+    cursor = {"missing": None, "offset": f"{commit.dataset_digest}:2",
+              "uppercase": commit.cursor.upper(), "padded": f"{commit.dataset_digest}:01"}[variant]
+    changed = dict(evidence, backend_commit=replace(commit, cursor=cursor))
+    with pytest.raises(ValueError, match="backend cursor"):
+        publish(root, reader, changed)
+    publish(*save)
+    with pytest.raises(ValueError, match="backend cursor"):
+        guard.restore_checkpoint(root, **changed)
 
 
 @pytest.mark.parametrize("change", [
@@ -190,8 +223,8 @@ def test_other_valid_inputs_and_receipt_cannot_replace_the_saved_ones(tmp_path, 
             guard.restore_checkpoint(root, **dict(evidence, backend_commit=invalid))
 
 
-@pytest.mark.parametrize("change", [None, {"cursor": None}, {"cursor": "0" * 64 + ":1"}, {"status": "received"},
-                                    {"receipt_digest": "0" * 64}, {"extra": True}])
+@pytest.mark.parametrize("change", [None, "offset", {"cursor": None}, {"cursor": "0" * 64 + ":1"},
+                                    {"status": "received"}, {"receipt_digest": "0" * 64}, {"extra": True}])
 def test_resealed_binding_still_requires_valid_evidence(save, change):
     root, _, evidence = save
     marker = publish(*save)
@@ -199,6 +232,8 @@ def test_resealed_binding_still_requires_valid_evidence(save, change):
     record = json.loads(manifest.read_bytes())
     if change is None:
         del record["binding"]
+    elif change == "offset":
+        record["binding"]["cursor"] = f"{record['binding']['dataset_digest']}:2"
     else:
         record["binding"].update(change)
     manifest.write_bytes(encode(record))
@@ -228,8 +263,10 @@ def test_interrupted_publication_allows_only_the_original_retry(save, monkeypatc
     assert guard.prune(root, 1) == [] and (root / "iter_0000000").exists()
     with pytest.raises(ValueError, match="conflicting pending"):
         guard.commit_checkpoint(root, 1, expected_files=expected_files(1))
+    commit = evidence["backend_commit"]
+    changed = dict(evidence, backend_commit=replace(commit, cursor=f"{commit.dataset_digest}:2"))
     with pytest.raises(ValueError, match="conflicting pending"):
-        guard.commit_checkpoint(root, 1, expected_files=expected_files(1), cursor=f"{reader.digest}:2", **evidence)
+        guard.commit_checkpoint(root, 1, expected_files=expected_files(1), cursor=f"{reader.digest}:2", **changed)
     publish(*save)
     assert guard.restore_checkpoint(root, **evidence)["reader"].cursor == reader.cursor
 

@@ -231,11 +231,15 @@ GPU 拉取器在内部调用 `--hub-worker`，复核计划和部署，在预检�
 
 ### 调整 rollout 请求
 
-| 可选控制项 | 行为 |
-| --- | --- |
-| 训练端 `HARBORRL_HUB_SUBMIT_BATCH_SIZE=8` | 取值 1–64，默认 1。大于 1 时先用 `GET /hub/rollout_tasks/capabilities` 协商，遵守服务端上限。缺少上限或收到 HTTP 404、405、501 时回退到逐条提交。批量 POST 结果不明时，切勿拆成单条重发。 |
-| 训练端 `HARBORRL_HUB_STATUS_WAIT_S=10` | 等待任一待处理尝试结束。响应不含 `long_poll` 时恢复普通轮询。 |
-| rollout 执行器 `--pull-wait-s 10` | 等待可领取任务。快速空响应仍会触发退避。两种等待均默认 0 秒，上限 20 秒。管理器等待名额耗尽时可立即返回。 |
+三项都留空即可自动启用协商。rollout 执行器和训练端在首次需要时请求 `GET /hub/rollout_tasks/capabilities`，分别根据 `max_wait_s` 和 `max_batch_size` 确定等待和批量上限。缺少哪项能力就只关闭对应的自动功能，返回 HTTP 404、405、501 时两项都关闭。认证或网络错误会报错。提交结果不明时切勿重发。
+
+| 控制项 | 自动行为 | 关闭方式 |
+| --- | --- | --- |
+| rollout 执行器 `--pull-wait-s` | 最多等待 3 秒，任务入队即唤醒。快速空响应仍会触发退避。 | `--pull-wait-s 0` |
+| 训练端 `HARBORRL_HUB_STATUS_WAIT_S` | 最多等待 3 秒，任一待处理尝试结束即唤醒。响应不含 `long_poll` 时恢复普通轮询。 | `HARBORRL_HUB_STATUS_WAIT_S=0` |
+| 训练端 `HARBORRL_HUB_SUBMIT_BATCH_SIZE` | 每次最多提交 8 个尝试，遵守服务端上限。尾批不足时立即提交。 | `HARBORRL_HUB_SUBMIT_BATCH_SIZE=1` |
+
+三项可独立设置。训练进程的环境变量优先于共享 JSON 文件，文件中的数字 `0` 和 `1` 也是显式设置。手动指定的等待时间上限为 20 秒，同时受请求超时和剩余 rollout 时限约束。管理器等待名额耗尽时可立即响应。批量大小取值 1–64，受服务端声明的上限约束。三项都显式关闭时跳过协商。
 
 ### 取消和恢复受管运行
 

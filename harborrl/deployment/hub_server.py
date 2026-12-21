@@ -26,7 +26,7 @@ from typing import Dict, List, Optional
 from urllib.parse import parse_qs, urlsplit
 
 from harborrl.deployment.hub_journal import HubJournal, records
-from harborrl.deployment.hub_protocol import HUB_SCHEMA, MAX_BATCH_SIZE, wait_seconds
+from harborrl.deployment.hub_protocol import HUB_SCHEMA, MAX_BATCH_SIZE, MAX_WAIT_S, ROLLOUT_CAPABILITIES, wait_seconds
 from harborrl.trajectories.native import digest
 
 MAX_WAITERS = 128
@@ -758,8 +758,8 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
                         return self.reply(204, {})  # No content
                     return self.reply(200, task)
 
-                elif path == '/hub/rollout_tasks/capabilities':
-                    return self.reply(200, {'max_batch_size': MAX_BATCH_SIZE})
+                elif path == ROLLOUT_CAPABILITIES:
+                    return self.reply(200, {'max_batch_size': MAX_BATCH_SIZE, 'max_wait_s': MAX_WAIT_S})
 
                 elif path == "/pull/rollout_task":
                     worker_id = self.headers.get("X-Worker-ID", "")

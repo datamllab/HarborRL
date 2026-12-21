@@ -32,7 +32,8 @@ from urllib.request import Request
 from urllib.error import HTTPError, URLError
 
 from harborrl.deployment.hub_protocol import (
-    MAX_WAIT_S, ROLLOUT_CANCELLED, RolloutCancelled, hub_opener, wait_seconds,
+    AUTO_WAIT_S, MAX_WAIT_S, ROLLOUT_CANCELLED, ROLLOUT_CAPABILITIES, RolloutCancelled,
+    RolloutCapabilities, hub_opener, wait_seconds,
 )
 from harborrl.tasks.locks import strict_json
 
@@ -67,16 +68,23 @@ class PullerConfig:
     profile_path: str = None
     task_path: str = None
     gateway_host: str = None
-    pull_wait_s: float = 0
+    pull_wait_s: float | None = None
     watch_cancel: bool = False
     deployment_file: str | None = None
 
     def __post_init__(self):
-        self.pull_wait_s = wait_seconds(self.pull_wait_s)
+        if self.pull_wait_s is not None:
+            self.pull_wait_s = wait_seconds(self.pull_wait_s)
+        elif self.node_type == 'gpu':
+            self.pull_wait_s = 0
 
 
 class HubClientError(RuntimeError):
     """Base exception for hub client errors."""
+
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class TaskExecutionError(HubClientError):
@@ -98,7 +106,7 @@ def _http_request(url, data=None, *, token=None, timeout=30, method=None, header
 
     try:
         with urlopen(req, timeout=timeout) as response:
-            if response.status == 204 and req.get_method() == 'GET' and expected_status == 200:
+            if response.status == 204 and req.get_method() == 'GET' and req.selector.startswith('/pull/'):
                 return {}
             if response.status != expected_status:
                 raise HubClientError(f'unexpected Hub HTTP {response.status}')
@@ -108,7 +116,7 @@ def _http_request(url, data=None, *, token=None, timeout=30, method=None, header
             return result
     except HTTPError as exc:
         exc.close()
-        raise HubClientError(f'Hub HTTP {exc.code}') from exc
+        raise HubClientError(f'Hub HTTP {exc.code}', status=exc.code) from exc
     except (URLError, HTTPException, OSError, ValueError) as exc:
         raise HubClientError('incomplete Hub response') from exc
 
@@ -331,6 +339,7 @@ class RolloutPuller(BasePuller):
         if config.node_type != 'rollout':
             raise ValueError("RolloutPuller requires node_type='rollout'")
         self.prewarm_transformers = prewarm_transformers
+        self._capabilities = RolloutCapabilities()
 
     def _main_loop(self):
         # Warm once before taking any lease. The base loop checks running
@@ -343,16 +352,31 @@ class RolloutPuller(BasePuller):
         """GET /pull/rollout_task with the X-Worker-ID header."""
         url = urljoin(self.config.hub_url, '/pull/rollout_task')
         self.last_pull_waited = False
+        timeout = TASK_PULL_TIMEOUT
         wait_s = self.config.pull_wait_s
+        if wait_s is None:
+            # Pipeline shutdown budgets one pull, including capability discovery.
+            deadline = time.monotonic() + timeout
+            identity = (self.config.hub_url, self.config.node_id, self.config.token)
+
+            def fetch():
+                return _http_request(urljoin(self.config.hub_url, ROLLOUT_CAPABILITIES),
+                                     token=self.config.token, timeout=TASK_PULL_TIMEOUT, method='GET')
+
+            wait_s = self._capabilities.resolve(identity, fetch, HubClientError).wait_s
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise HubClientError('Hub rollout pull deadline reached during capability discovery')
         if wait_s:
+            wait_s = min(wait_s, timeout * .8)
             url += f'?wait_s={wait_s}'
         started = time.monotonic()
         try:
             response = _http_request(
-                url, token=self.config.token, timeout=TASK_PULL_TIMEOUT,
+                url, token=self.config.token, timeout=timeout,
                 method='GET', headers={'X-Worker-ID': self.config.node_id})
         except HubClientError as exc:
-            if '404' in str(exc) or '503' in str(exc):
+            if exc.status in (404, 503):
                 return None
             raise
         if response and response.get('task_id'):
@@ -586,8 +610,9 @@ def main():
     parser.add_argument('--prewarm-transformers', action='store_true',
                         help='Import AutoTokenizer before the first rollout pull')
 
-    parser.add_argument('--pull-wait-s', type=wait_seconds, default=0,
-                        help=f'Rollout long poll in seconds (default: 0, capped at {MAX_WAIT_S})')
+    parser.add_argument('--pull-wait-s', type=wait_seconds,
+                        help=f'Rollout long poll in seconds (auto: up to {AUTO_WAIT_S:g} on supported Hubs, '
+                             f'0 disables, capped at {MAX_WAIT_S})')
     parser.add_argument('--watch-cancel', action='store_true',
                         help='Watch for Hub cancellation of the current rollout and interrupt its attempt')
     parser.add_argument('--rollout-slots', type=int, choices=(1, 2, 4, 8),

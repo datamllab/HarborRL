@@ -1,6 +1,7 @@
 """CPU contracts for the Hub queue, HTTP clients and durable reconciliation."""
 import asyncio
 import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -30,17 +31,46 @@ def hub(tmp_path):
 
 
 @pytest.fixture
-def url(hub, monkeypatch):
+def server(hub, monkeypatch):
     monkeypatch.setattr(hub_client, 'urlopen', build_opener(ProxyHandler({})).open)
     with make_hub_server(hub, host='127.0.0.1', port=0) as server:
         thread = threading.Thread(target=server.serve_forever, args=(.02,))
         thread.start()
         try:
-            yield f'http://127.0.0.1:{server.server_port}'
+            yield server
         finally:
             hub.close()
             server.shutdown()
             thread.join(2)
+
+
+@pytest.fixture
+def url(server):
+    return f'http://127.0.0.1:{server.server_port}'
+
+
+@pytest.fixture
+def wire(server, monkeypatch):
+    """Observe real HTTP exchanges and optionally emulate an older capability endpoint."""
+    handler = server.RequestHandlerClass
+    read, reply = handler._read_json_body, handler.reply
+    trace = SimpleNamespace(capabilities=None, responses=[], statuses=[])
+
+    def read_body(self):
+        body = read(self)
+        if self.path.endswith('/status'):
+            trace.statuses.append(body)
+        return body
+
+    def respond(self, status, payload):
+        if self.path == '/hub/rollout_tasks/capabilities' and trace.capabilities is not None:
+            status, payload = trace.capabilities
+        trace.responses.append((self.path, status))
+        return reply(self, status, payload)
+
+    monkeypatch.setattr(handler, '_read_json_body', read_body)
+    monkeypatch.setattr(handler, 'reply', respond)
+    return trace
 
 
 def observe_wait(monkeypatch, condition):
@@ -96,6 +126,38 @@ def test_fifo_competing_claims_and_atomic_conflicts(hub):
     assert hub.pull_rollout_task('idle') is None
 
 
+def test_default_first_pull_and_direct_status_wake_over_http(hub, url, wire, tmp_path, monkeypatch):
+    # Capture the real CLI-built puller before starting its first request.
+    token = tmp_path / 'token'
+    hub.hub_token = 'example'
+    token.write_text(hub.hub_token)
+    monkeypatch.setattr(sys, 'argv', ['worker', '--node-type', 'rollout', '--node-id', 'worker',
+                                      '--hub-url', url, '--token-file', str(token)])
+    monkeypatch.setattr(hub_client.signal, 'signal', lambda *args: None)
+    workers = []
+    monkeypatch.setattr(hub_client.RolloutPuller, 'start', lambda worker: workers.append(worker))
+    hub_client.main()
+    worker, = workers
+    client = training.HubRolloutClient(url, 'outside', hub.hub_token)
+    assert not wire.responses
+    available = observe_wait(monkeypatch, hub._available)
+    changed = observe_wait(monkeypatch, hub._changed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pull = pool.submit(worker._pull_task)
+        assert available.wait(2)
+        task = client.submit_attempt({'slot_id': '0'})
+        assert pull.result(2)['task_id'] == task
+        status = pool.submit(client.task_status, [task])
+        assert changed.wait(2)
+        worker._post_result(task, success=True, result={'reward': 1})
+        reply = status.result(2)
+    assert reply['long_poll'] and reply['tasks'][task]['status'] == 'completed'
+    assert wire.statuses == [{'task_ids': [task], 'wait_s': 3}]
+    assert [(path, code) for path, code in wire.responses if path.startswith('/pull/')] == [
+        ('/pull/rollout_task?wait_s=3.0', 200)]
+    assert wire.responses.count(('/hub/rollout_tasks/capabilities', 200)) == 2
+
+
 def test_http_idle_wakeup_and_any_terminal_batch(hub, url, monkeypatch):
     worker = hub_client.RolloutPuller(hub_client.PullerConfig(url, 'worker', 'rollout', '', pull_wait_s=5))
     client = training.HubRolloutClient(url, 'outside', '', wait_s=5, submit_batch_size=2)
@@ -124,6 +186,87 @@ def test_http_idle_wakeup_and_any_terminal_batch(hub, url, monkeypatch):
     before = time.monotonic()
     assert hub.rollout_task_status([ids[1]], wait_s=.04)['tasks'][ids[1]]['status'] == 'assigned'
     assert .025 <= time.monotonic() - before < 2
+
+
+@pytest.mark.parametrize('code,limits,width,wait', [
+    (404, {}, 1, None), (405, {}, 1, None), (501, {}, 1, None), (200, {}, 1, None),
+    (200, {'max_batch_size': 4}, 4, None), (200, {'max_wait_s': 1.5}, 1, 1.5),
+    (200, {'max_batch_size': 2, 'max_wait_s': 0}, 2, None),
+])
+def test_independent_http_capabilities_and_legacy_requests(url, wire, code, limits, width, wait):
+    wire.capabilities = (code, limits)
+    client = training.HubRolloutClient(url, 'run', '')
+    worker = hub_client.RolloutPuller(hub_client.PullerConfig(url, 'worker', 'rollout', ''))
+    assert client.prepare_dispatch(time.monotonic() + 10) == width
+    attempts = [{'slot_id': i} for i in range(2)]
+    if width == 1:
+        ids = [client.submit_attempt(a) for a in attempts]
+    else:
+        ids = client.submit_batch(attempts)
+    for task in ids:
+        assert worker._pull_task()['task_id'] == task
+        worker._post_result(task, success=True, result={})
+        assert client.task_status([task])['tasks'][task]['status'] == 'completed'
+    assert wire.responses.count(('/hub/rollout_tasks/capabilities', code)) == 2
+    assert wire.responses.count(('/hub/rollout_tasks/batch', 201)) == int(width > 1)
+    pull = '/pull/rollout_task' + (f'?wait_s={wait}' if wait else '')
+    assert wire.responses.count((pull, 200)) == 2
+    assert wire.statuses == [dict(task_ids=[task], **({'wait_s': wait} if wait else {})) for task in ids]
+
+
+@pytest.mark.parametrize('response', [
+    (401, {}), (403, {}), (503, {}), (204, {}), (200, []), (200, {'max_batch_size': True}),
+    (200, {'max_wait_s': '3'}), (200, {'max_wait_s': -1}), (200, {'max_wait_s': float('nan')}),
+])
+def test_failed_probe_never_authorizes_a_pull_or_dispatch(url, wire, response):
+    wire.capabilities = response
+    worker = hub_client.RolloutPuller(hub_client.PullerConfig(url, 'worker', 'rollout', 'example'))
+    client = training.HubRolloutClient(url, 'run', 'example')
+    with pytest.raises(hub_client.HubClientError):
+        worker._pull_task()
+    with pytest.raises(training.HubRolloutError):
+        client.prepare_dispatch(time.monotonic() + 10)
+    assert wire.responses == [('/hub/rollout_tasks/capabilities', response[0])] * 2
+
+
+def test_probe_cache_tracks_identity_and_does_not_cache_timeouts(url, wire, monkeypatch):
+    config = hub_client.PullerConfig(url, 'worker', 'rollout', 'first')
+    worker = hub_client.RolloutPuller(config)
+    client = training.HubRolloutClient(url, 'run', 'first', timeout=2)
+    clock = SimpleNamespace(now=1)
+    monkeypatch.setattr(training, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    timeouts = []
+
+    def timeout(request, *, timeout):
+        timeouts.append(timeout)
+        raise TimeoutError('disconnected')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hub_client, 'urlopen', timeout)
+        patch.setattr(client.opener, 'open', timeout)
+        with pytest.raises(hub_client.HubClientError):
+            worker._pull_task()
+        with pytest.raises(training.HubRolloutError, match='disconnected'):
+            client.prepare_dispatch(2)
+    assert timeouts == [hub_client.TASK_PULL_TIMEOUT, 1]
+    wire.capabilities = (200, {})
+    assert client.prepare_dispatch(10) == 1
+    assert worker._pull_task() is None
+    wire.capabilities = None
+    config.token = client.token = 'second'
+    assert client.prepare_dispatch(10) == 8
+    task = client.submit_attempt({'slot_id': '0'})
+    assert worker._pull_task()['task_id'] == task
+    assert ('/pull/rollout_task?wait_s=3.0', 200) in wire.responses
+    worker._post_result(task, success=True, result={})
+    client.task_status([task])
+    clock.now = 9
+    client.task_status([task])
+    assert [body['wait_s'] for body in wire.statuses] == [1.6, .8]
+    clock.now = 10
+    with pytest.raises(training.HubRolloutError, match='deadline'):
+        client.task_status([task])
+    assert wire.responses.count(('/hub/rollout_tasks/capabilities', 200)) == 4
 
 
 def test_wait_limits_and_shutdown(hub, monkeypatch):
@@ -277,9 +420,10 @@ def test_legacy_report_and_damaged_journal(tmp_path):
         manager(tmp_path)
 
 
-def test_no_replay_after_lost_batch_reply(hub, url, monkeypatch):
-    client = training.HubRolloutClient(url, 'run', '', submit_batch_size=4)
-    assert client.prepare_dispatch(time.monotonic() + 5) == 4
+@pytest.mark.parametrize('batch_size', [None, 4])
+def test_no_replay_after_lost_batch_reply(hub, url, monkeypatch, batch_size):
+    client = training.HubRolloutClient(url, 'run', '', submit_batch_size=batch_size)
+    assert client.prepare_dispatch(time.monotonic() + 5) == (8 if batch_size is None else 4)
     calls = []
     submit = hub.submit_rollout_tasks
 
@@ -292,6 +436,25 @@ def test_no_replay_after_lost_batch_reply(hub, url, monkeypatch):
     with pytest.raises(training.HubRolloutError, match='lost acknowledgement'):
         client.submit_batch([{'slot_id': 0}, {'slot_id': 1}])
     assert calls == [2] and len(hub.rollout_tasks) == 2
+
+
+@pytest.mark.parametrize('status,body', [(404, {}), (201, {'tasks': []})])
+def test_ambiguous_batch_http_response_never_falls_back(hub, url, server, monkeypatch, status, body):
+    handler = server.RequestHandlerClass
+    reply = handler.reply
+    posts = []
+
+    def ambiguous(self, code, payload):
+        if self.command == 'POST':
+            posts.append(self.path)
+            return reply(self, status, body)
+        return reply(self, code, payload)
+
+    monkeypatch.setattr(handler, 'reply', ambiguous)
+    client = training.HubRolloutClient(url, 'run', 'example')
+    with pytest.raises(training.HubRolloutError, match='404|outcome unknown'):
+        client.submit_batch([{'slot_id': i} for i in range(8)])
+    assert posts == ['/hub/rollout_tasks/batch'] and len(hub.rollout_tasks) == 8
 
 
 def test_pipeline_reconciles_cancelled_ack_by_digest(hub, url, monkeypatch):
@@ -313,34 +476,44 @@ def test_pipeline_reconciles_cancelled_ack_by_digest(hub, url, monkeypatch):
     assert len(hub.reports_path.read_bytes().splitlines()) == 1
 
 
-@pytest.mark.parametrize('mode', ['default', 'batch', 'legacy'])
-def test_dispatch_same_load(hub, url, tmp_path, monkeypatch, mode):
-    """Send the same four slots, completing in reverse order under each protocol."""
+@pytest.mark.parametrize('mode,expected_chunks,expected_wait', [
+    ('disabled', [1] * 4, None), ('batch', [3, 1], 3), ('legacy', [1] * 4, 3),
+    ('default', [8], 3), ('limited', [3, 3, 2], 3),
+])
+def test_dispatch_same_load(hub, url, wire, tmp_path, monkeypatch, mode, expected_chunks, expected_wait):
+    """Complete two groups in reverse order under each protocol."""
     for key in ('TOKEN_FILE', 'ENV_FILE', 'TASK_PATH_MAP', 'STATUS_WAIT_S', 'SUBMIT_BATCH_SIZE'):
         monkeypatch.delenv('HARBORRL_HUB_' + key, raising=False)
     monkeypatch.setenv('HARBORRL_HUB_URL', url)
     monkeypatch.setenv('RUN_ID', 'external')
     monkeypatch.setenv('RUN_DIR', str(tmp_path))
     monkeypatch.setenv('HARBORRL_PROFILING', '{"mode":"off"}')
-    if mode != 'default':
+    if mode == 'disabled':
+        monkeypatch.setenv('HARBORRL_HUB_SUBMIT_BATCH_SIZE', '1')
+        monkeypatch.setenv('HARBORRL_HUB_STATUS_WAIT_S', '0')
+    elif mode in ('batch', 'legacy'):
         monkeypatch.setenv('HARBORRL_HUB_SUBMIT_BATCH_SIZE', '3')
         monkeypatch.setenv('HARBORRL_HUB_STATUS_WAIT_S', '3')
+    elif mode == 'limited':
+        wire.capabilities = (200, {'max_batch_size': 3, 'max_wait_s': 5})
+    if mode == 'legacy':
+        wire.capabilities = (404, {})
+    count = 8 if mode in ('default', 'limited') else 4
+    polling = mode in ('disabled', 'legacy')
     chunks, waits, polls = [], [], []
-    submitted = threading.Event()
+    submitted = threading.Event() if polling else observe_wait(monkeypatch, hub._changed)
+    finished = threading.Event()
     request = training.HubRolloutClient._request
 
     def observe(client, method, path, body=None):
-        if method == 'GET' and mode == 'legacy':
-            raise training.HubRolloutError('old server', status=404)
         if path.endswith('/status'):
             waits.append(body.get('wait_s'))
             if mode == 'legacy':
                 body = {'task_ids': body['task_ids']}
-            if mode != 'batch':
+            if polling:
                 reply = request(client, method, path, body)
                 submitted.set()
                 return reply
-            submitted.set()
         elif method == 'POST':
             chunks.append(len(body.get('requests', [None])))
         return request(client, method, path, body)
@@ -348,15 +521,13 @@ def test_dispatch_same_load(hub, url, tmp_path, monkeypatch, mode):
     async def policy(*args):
         return '3'
 
-    sleep = asyncio.sleep
-
-    async def short_poll(delay):
+    async def record_poll(delay):
         polls.append(delay)
-        await sleep(.01)
+        assert await asyncio.to_thread(finished.wait, 4)
 
     monkeypatch.setattr(training.HubRolloutClient, '_request', observe)
     monkeypatch.setattr(rollout, 'hub_policy_version', policy)
-    monkeypatch.setattr(rollout.asyncio, 'sleep', short_poll)
+    monkeypatch.setattr(rollout.asyncio, 'sleep', record_poll)
     options = dict(serving_endpoint='test', hf_ckpt='test', tokenizer_digest='t', template_digest='p',
                    model_tag='test', max_output_tokens=64, max_context=128)
     config = rollout.HubDispatchConfig(options, None, 8)
@@ -365,12 +536,13 @@ def test_dispatch_same_load(hub, url, tmp_path, monkeypatch, mode):
     task = dict(id='task', path='task', revision='1', task_digest='fixed',
                 reward_profile={'key': 'score', 'scale': .5, 'raw_range': None})
     groups = [[SimpleNamespace(group_index=index, metadata={'native_task': task},
-                              Status=SimpleNamespace(COMPLETED='done')) for _ in range(2)] for index in (8, 2)]
-    worker = hub_client.RolloutPuller(hub_client.PullerConfig(url, 'worker', 'rollout', ''))
+                              Status=SimpleNamespace(COMPLETED='done')) for _ in range(count // 2)] for index in (8, 2)]
+    worker = hub_client.RolloutPuller(hub_client.PullerConfig(url, 'worker', 'rollout', '',
+                                                              pull_wait_s=0 if mode == 'disabled' else None))
 
     def complete():
         assert submitted.wait(4)
-        leases = [worker._pull_task() for _ in range(4)]
+        leases = [worker._pull_task() for _ in range(count)]
         for i, lease in reversed(list(enumerate(leases))):
             req = lease['request']
             assert RewardProfile(**req['reward_profile']) == reward
@@ -378,19 +550,64 @@ def test_dispatch_same_load(hub, url, tmp_path, monkeypatch, mode):
                   'readiness': 'RL_READY', 'integrity_errors': [], 'evaluation': reward.resolve({'score': i})}
             path = publish(tmp_path / f'{i}.json', ir)
             worker._post_result(lease['task_id'], success=True, result={'ir_path': str(path), 'ir_sha256': digest(ir)})
+        finished.set()
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(complete)
         asyncio.run(rollout.run_hub_groups(args, groups, 1, config=config))
         future.result(2)
-    assert [s.reward['score'] for group in groups for s in group] == [0, .5, 1, 1.5]
-    assert chunks == ([3, 1] if mode == 'batch' else [1] * 4)
-    assert waits[0] == (None if mode == 'default' else 3)
-    if mode == 'batch':
-        assert not polls
-    else:
-        assert polls and polls[0] == 2
-    assert len(hub.reports_path.read_bytes().splitlines()) == 4
+    assert [s.reward['score'] for group in groups for s in group] == [i * .5 for i in range(count)]
+    assert chunks == expected_chunks and waits[0] == expected_wait
+    assert polls == ([2] if polling else [])
+    assert len(hub.reports_path.read_bytes().splitlines()) == count
+    probes = [code for path, code in wire.responses if path.endswith('/capabilities')]
+    assert probes == ([] if mode == 'disabled' else [404 if mode == 'legacy' else 200] * 2)
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_probe_shares_pull_timeout_but_does_not_count_as_idle(monkeypatch, legacy):
+    clock = SimpleNamespace(now=100.0)
+    base = 'http://127.0.0.1'
+    calls = []
+
+    def request(url, *, timeout, **kwargs):
+        calls.append((url.removeprefix(base), timeout))
+        if url.endswith('/capabilities'):
+            clock.now += 29
+            if legacy:
+                raise hub_client.HubClientError('old Hub', status=404)
+            return {'max_wait_s': 20}
+        return {}
+
+    monkeypatch.setattr(hub_client, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(hub_client, '_http_request', request)
+    worker = hub_client.RolloutPuller(hub_client.PullerConfig(base, 'worker', 'rollout', ''))
+    assert worker._pull_task() is None
+    pull = '/pull/rollout_task'
+    assert calls == [('/hub/rollout_tasks/capabilities', 30), (pull if legacy else pull + '?wait_s=0.8', 1)]
+    assert not worker.last_pull_waited
+    # The next pull reuses the capability result but gets a fresh budget.
+    assert worker._pull_task() is None
+    assert calls[2:] == [(pull if legacy else pull + '?wait_s=3.0', 30)]
+
+
+@pytest.mark.parametrize('elapsed', [30, 31])
+def test_exhausted_probe_budget_prevents_claim(monkeypatch, elapsed):
+    clock = SimpleNamespace(now=100.0)
+    calls = []
+
+    def request(url, *, timeout, **kwargs):
+        calls.append((url, timeout))
+        clock.now += elapsed
+        return {'max_wait_s': 20}
+
+    monkeypatch.setattr(hub_client, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(hub_client, '_http_request', request)
+    worker = hub_client.RolloutPuller(hub_client.PullerConfig('http://127.0.0.1', 'worker', 'rollout', ''))
+    with pytest.raises(hub_client.HubClientError, match='pull deadline'):
+        worker._pull_task()
+    assert calls == [('http://127.0.0.1/hub/rollout_tasks/capabilities', 30)]
+    assert not worker.last_pull_waited
 
 
 def test_old_worker_backoff_and_no_extra_sleep_after_long_poll(monkeypatch):

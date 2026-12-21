@@ -17,7 +17,10 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib import request, error
 
-from harborrl.deployment.hub_protocol import MAX_BATCH_SIZE, hub_opener, wait_seconds
+from harborrl.deployment.hub_protocol import (
+    AUTO_BATCH_SIZE, MAX_BATCH_SIZE, ROLLOUT_CAPABILITIES, RolloutCapabilities, hub_opener, wait_seconds,
+)
+from harborrl.tasks.locks import strict_json
 from harborrl.trajectories.native import RewardProfile, encode
 
 
@@ -31,7 +34,7 @@ class HubRolloutClient:
     """Synchronous urllib client; safe to call from asyncio.to_thread."""
 
     def __init__(self, hub_url, run_id, token, *, timeout=120,
-                 poll_interval=2.0, opener=None, wait_s=0, submit_batch_size=1):
+                 poll_interval=2.0, opener=None, wait_s=None, submit_batch_size=None):
         self.base_url = hub_url.rstrip("/")
         self.run_id = run_id
         self.token = token
@@ -39,7 +42,10 @@ class HubRolloutClient:
         self.poll_interval = poll_interval
         self.opener = opener or hub_opener()
         self.deadline = None
-        self.wait_s = wait_seconds(wait_s)
+        self._capabilities = RolloutCapabilities()
+        self.wait_s = None if wait_s is None else wait_seconds(wait_s)
+        if submit_batch_size is None:
+            submit_batch_size = AUTO_BATCH_SIZE
         if type(submit_batch_size) is not int or not 1 <= submit_batch_size <= MAX_BATCH_SIZE:
             raise ValueError(f'submit_batch_size must be in 1..{MAX_BATCH_SIZE}')
         self.submit_batch_size = submit_batch_size
@@ -61,9 +67,11 @@ class HubRolloutClient:
         req = request.Request(url, data=data, headers=headers, method=method)
         try:
             with self.opener.open(req, timeout=self._timeout()) as response:
-                return json.load(response)
+                if method == 'GET' and response.status != 200:
+                    raise HubRolloutError(f'unexpected Hub HTTP {response.status}')
+                return strict_json(response.read().decode('utf-8'))
         except error.HTTPError as exc:
-            if self.token:
+            if self.token or method == 'GET':
                 exc.close()
                 raise HubRolloutError(f'{method} {path}: HTTP {exc.code}', status=exc.code) from exc
             try:
@@ -91,25 +99,26 @@ class HubRolloutClient:
             raise HubRolloutError('Hub submit returned no task_id, outcome unknown')
         return task_id
 
+    def _limits(self):
+        identity = (self.base_url, self.run_id, self.token)
+        return self._capabilities.resolve(
+            identity, lambda: self._request('GET', ROLLOUT_CAPABILITIES), HubRolloutError)
+
     def prepare_dispatch(self, deadline):
-        """Only negotiate on a read. Never replay a POST after an ambiguous reply."""
+        """Negotiate before submitting. Never replay a POST after an ambiguous reply."""
         self.deadline = deadline
-        if self.submit_batch_size == 1:
+        if self.submit_batch_size == 1 and self.wait_s is not None:
             return 1
-        try:
-            capabilities = self._request('GET', '/hub/rollout_tasks/capabilities')
-        except HubRolloutError as exc:
-            if exc.status in (404, 405, 501):
-                return 1
-            raise
-        size = capabilities.get('max_batch_size', 1)
-        if type(size) is not int or size < 1:
-            raise HubRolloutError('invalid Hub batch capability')
-        return min(self.submit_batch_size, size)
+        return min(self.submit_batch_size, self._limits().max_batch_size)
 
     def submit_batch(self, attempts):
         if not 1 <= len(attempts) <= self.submit_batch_size:
             raise HubRolloutError('invalid Hub submission batch size')
+        limit = self._limits().max_batch_size if self.submit_batch_size > 1 else 1
+        if len(attempts) > limit:
+            raise HubRolloutError('submission exceeds Hub batch limit')
+        if limit == 1:
+            return [self.submit_attempt(attempts[0])]
         reply = self._request('POST', '/hub/rollout_tasks/batch',
                               {'run_id': self.run_id, 'requests': attempts})
         tasks = reply.get('tasks') if isinstance(reply, dict) else None
@@ -119,10 +128,17 @@ class HubRolloutClient:
 
     def task_status(self, task_ids):
         body = {'task_ids': list(task_ids)}
-        if self.wait_s:
+        wait_s = self.wait_s
+        if wait_s is None and body['task_ids']:
+            wait_s = self._limits().wait_s
+        if wait_s:
             # Keep room for HTTP framing and the response within both deadlines.
-            body['wait_s'] = min(self.wait_s, self._timeout() * .8)
-        return self._request('POST', '/hub/rollout_tasks/status', body)
+            body['wait_s'] = min(wait_s, self._timeout() * .8)
+        reply = self._request('POST', '/hub/rollout_tasks/status', body)
+        if (not isinstance(reply, dict) or not isinstance(reply.get('tasks'), dict)
+                or type(reply.get('long_poll', False)) is not bool):
+            raise HubRolloutError('invalid Hub status response')
+        return reply
 
 
 def load_attempt_ir(task_id, result, *, expected_policy_version=None,
@@ -285,8 +301,9 @@ def client_from_environment():
     if token_file:
         token = Path(token_file).read_text().strip()
     run_id = os.environ.get("RUN_ID") or extra.get("RUN_ID") or "adhoc"
-    size = os.environ.get('HARBORRL_HUB_SUBMIT_BATCH_SIZE', extra.get('HARBORRL_HUB_SUBMIT_BATCH_SIZE', 1))
+    # JSON numbers 0 and 1 are explicit overrides, even when the other option is absent.
+    wait = os.environ.get('HARBORRL_HUB_STATUS_WAIT_S', extra.get('HARBORRL_HUB_STATUS_WAIT_S'))
+    size = os.environ.get('HARBORRL_HUB_SUBMIT_BATCH_SIZE', extra.get('HARBORRL_HUB_SUBMIT_BATCH_SIZE'))
     if isinstance(size, str) and size.isdecimal():
         size = int(size)
-    return HubRolloutClient(hub_url, run_id, token,
-                            wait_s=setting('HARBORRL_HUB_STATUS_WAIT_S', '0'), submit_batch_size=size)
+    return HubRolloutClient(hub_url, run_id, token, wait_s=wait, submit_batch_size=size)

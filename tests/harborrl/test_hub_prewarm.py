@@ -17,7 +17,7 @@ def worker(tmp_path, monkeypatch):
     profile = tmp_path / 'profile.json'
     profile.write_text('{}')
     argv = ['hub_client', '--hub-url', 'http://hub.example', '--node-id', 'worker',
-            '--node-type', 'rollout', '--token-file', str(token), '--working-dir', str(tmp_path),
+            '--node-type', 'rollout', '--pull-wait-s', '0', '--token-file', str(token), '--working-dir', str(tmp_path),
             '--gateway-host', '127.0.0.1', '--task-path', 'example', '--profile', str(profile)]
     monkeypatch.setattr(sys, 'argv', argv)
     monkeypatch.setenv('HARBORRL_HUB_ATTEMPT_MIRROR', str(tmp_path / 'mirror'))

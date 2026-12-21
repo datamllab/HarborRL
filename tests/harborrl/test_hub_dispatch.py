@@ -113,6 +113,22 @@ def pull(site, capsys):
     return task
 
 
+def test_managed_rollout_preserves_omissions_and_explicit_overrides(site, capsys, monkeypatch):
+    from harborrl.deployment.hub_dispatch import rollout_environment as managed_environment
+
+    plan = plan_for(site, capsys)
+    wait, size = 'HARBORRL_HUB_STATUS_WAIT_S', 'HARBORRL_HUB_SUBMIT_BATCH_SIZE'
+    values = managed_environment(plan, site.raw)
+    assert wait not in values and size not in values
+    site.env_file.write_text(json.dumps({**read_json(site.env_file), wait: 0, size: 1}))
+    values = managed_environment(plan, site.raw)
+    assert values[wait] == '0' and values[size] == '1'
+    monkeypatch.setenv(size, '4')
+    values = rollout_environment(managed_environment(plan, site.raw))
+    assert values[wait] == '0' and values[size] == '4' and not values['HARBORRL_HUB_ENV_FILE']
+    assert site.requests == []
+
+
 def test_offline_actions_and_missing_consent(site, capsys, tmp_path):
     site.token_file.unlink()
     plan = plan_for(site, capsys)
@@ -202,6 +218,7 @@ def test_real_http_handoff(site, tmp_path, monkeypatch, capsys, outcome):
             client = hub_rollout_client.client_from_environment()
             assert client.run_id == os.environ['RUN_ID'] == run_id
             assert client.base_url == site.url and client.token == site.hub.hub_token
+            assert client.prepare_dispatch(None) == 8
             options = rollout.hub_dispatch_config().options
             assert options['serving_endpoint'] == 'http://pool.invalid:30000'
             assert options['hf_ckpt'] == str(tmp_path / 'checkpoint')

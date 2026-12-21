@@ -205,6 +205,10 @@ def local_target(plan, *, environment):
                "CUDA_VISIBLE_DEVICES", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
                "http_proxy", "https_proxy", "no_proxy", "PYTHONPATH",
                "SLIME_DIR", "MEGATRON_DIR", "SGLANG_IMAGE", "HARBORRL_HUB_ENV_FILE"}
+    # A direct Hub launch reads the shared JSON on the trainer. Preserve its
+    # process overrides. Managed launches supply their validated overlay below.
+    if os.environ.get('HARBORRL_HUB_ENV_FILE') and 'HARBORRL_HUB_ENV_FILE' not in environment:
+        allowed.update({'HARBORRL_HUB_STATUS_WAIT_S', 'HARBORRL_HUB_SUBMIT_BATCH_SIZE'})
     child_env = {key: value for key, value in os.environ.items() if key in allowed}
     child_env["PATH"] = os.pathsep.join(
         [str(Path(sys.executable).parent), child_env.get("PATH", os.defpath)])

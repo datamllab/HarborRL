@@ -96,6 +96,48 @@ def test_explicit_hub_file_is_passed_to_training_and_ray(monkeypatch, tmp_path):
     assert 'UNRELATED_SECRET' not in forwarded
 
 
+@pytest.mark.parametrize('file_values,overrides,width,wait,probes', [
+    ({}, {}, 8, 3, 1),
+    ({'STATUS_WAIT_S': 0, 'SUBMIT_BATCH_SIZE': 1}, {}, 1, None, 0),
+    ({'STATUS_WAIT_S': 0}, {}, 8, None, 1),
+    ({'SUBMIT_BATCH_SIZE': 1}, {}, 1, 3, 1),
+    ({'STATUS_WAIT_S': 5, 'SUBMIT_BATCH_SIZE': 4}, {'STATUS_WAIT_S': '0', 'SUBMIT_BATCH_SIZE': '1'}, 1, None, 0),
+    ({'STATUS_WAIT_S': 0, 'SUBMIT_BATCH_SIZE': 1}, {'STATUS_WAIT_S': '5', 'SUBMIT_BATCH_SIZE': '12'}, 12, 5, 1),
+])
+def test_hub_training_overrides_survive_local_and_ray_launch(
+        monkeypatch, tmp_path, file_values, overrides, width, wait, probes):
+    import os
+    from harborrl.backends.slime_v032 import hub_rollout_client
+    from harborrl.deployment.training_target import local_target
+    from harborrl.platform.hub_train import rollout_environment
+
+    prefix = 'HARBORRL_HUB_'
+    settings = tmp_path / 'hub.json'
+    settings.write_text(json.dumps({prefix + 'URL': 'http://127.0.0.1',
+                                    **{prefix + k: v for k, v in file_values.items()}}))
+    monkeypatch.setattr(os, 'environ', {prefix + 'ENV_FILE': str(settings),
+                                       **{prefix + k: v for k, v in overrides.items()}})
+    target = local_target({'training_command': ['true']}, environment={'RUN_ID': 'run'})
+    monkeypatch.setattr(os, 'environ', rollout_environment(target.env))
+    calls = []
+
+    def request(self, method, path, body=None):
+        calls.append((method, body))
+        if method == 'GET':
+            return {'max_batch_size': 64, 'max_wait_s': 20}
+        return {'tasks': {'task': {'status': 'completed'}}}
+
+    monkeypatch.setattr(hub_rollout_client.HubRolloutClient, '_request', request)
+    client = hub_rollout_client.client_from_environment()
+    assert calls == []
+    assert client.prepare_dispatch(None) == width
+    client.task_status(['task'])
+    status = {'task_ids': ['task']}
+    if wait is not None:
+        status['wait_s'] = wait
+    assert calls == [('GET', None)] * probes + [('POST', status)]
+
+
 @pytest.fixture
 def published_ir(tmp_path):
     ir = {"identity": {"policy_version": "3", "task_digest": "task-sha"},

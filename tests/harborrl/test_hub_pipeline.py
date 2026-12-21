@@ -190,8 +190,8 @@ def launch(cli, loopback_hub, monkeypatch):
         if mode == 'late':
             pull = hub.pull_rollout_task
 
-            def cancel_during_pull(worker_id):
-                lease = pull(worker_id)
+            def cancel_during_pull(worker_id, **options):
+                lease = pull(worker_id, **options)
                 if lease:
                     cli.stop()
                 return lease

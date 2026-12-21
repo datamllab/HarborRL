@@ -244,7 +244,7 @@ def test_idle_and_disabled_watch_keep_the_old_call_and_request_count(monkeypatch
         return {}
 
     monkeypatch.setattr(client, '_http_request', request)
-    config = client.PullerConfig('http://127.0.0.1', 'worker', 'rollout', '')
+    config = client.PullerConfig('http://127.0.0.1', 'worker', 'rollout', '', pull_wait_s=0)
     assert client.RolloutPuller(replace(config, watch_cancel=True))._pull_task() is None
     worker = client.RolloutPuller(config)
     monkeypatch.setattr(worker, '_run_task', lambda task: {'success': True})

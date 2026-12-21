@@ -229,11 +229,15 @@ The GPU puller invokes `--hub-worker` internally. It rechecks the plan and deplo
 
 ### Tune rollout traffic
 
-| Optional control | Behavior |
-| --- | --- |
-| Trainer `HARBORRL_HUB_SUBMIT_BATCH_SIZE=8` | Accepts 1–64, default 1. Larger sizes negotiate `GET /hub/rollout_tasks/capabilities` and respect the server limit. A missing limit or HTTP 404, 405 or 501 falls back to single submissions. Never retry an ambiguous batch POST as individual tasks. |
-| Trainer `HARBORRL_HUB_STATUS_WAIT_S=10` | Wait for any pending attempt to settle. Without `long_poll` in the reply the trainer resumes ordinary polling. |
-| Rollout worker `--pull-wait-s 10` | Wait for work. A quick empty reply still triggers backoff. Both waits default to 0 and are capped at 20 seconds. A saturated manager can reply immediately. |
+Leave all three controls unset for automatic operation. At first use, the rollout worker and trainer read `GET /hub/rollout_tasks/capabilities`. Each client uses `max_wait_s` for bounded waits and `max_batch_size` for batching. A missing limit disables only the corresponding automatic feature. HTTP 404, 405 or 501 disables both. Authentication and transport errors propagate. Never replay a submission with an unknown outcome.
+
+| Control | Automatic behavior | Disable |
+| --- | --- | --- |
+| Rollout worker `--pull-wait-s` | Wait up to 3 seconds for work. Enqueuing a task wakes the worker. A quick empty reply still triggers backoff. | `--pull-wait-s 0` |
+| Trainer `HARBORRL_HUB_STATUS_WAIT_S` | Wait up to 3 seconds for any pending attempt to settle. Without `long_poll` in the reply the trainer resumes ordinary polling. | `HARBORRL_HUB_STATUS_WAIT_S=0` |
+| Trainer `HARBORRL_HUB_SUBMIT_BATCH_SIZE` | Submit up to 8 attempts per request, within the Hub limit. Send the final partial batch immediately. | `HARBORRL_HUB_SUBMIT_BATCH_SIZE=1` |
+
+Set each control independently. Trainer environment variables take precedence over the shared JSON file, including numeric `0` and `1` in the file. Explicit waits are capped at 20 seconds and bounded by the request timeout and any remaining rollout deadline. A saturated manager may respond immediately. Batch sizes accept 1–64 and respect the advertised limit. Setting all three disable values skips negotiation.
 
 ### Cancel and recover a managed run
 

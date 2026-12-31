@@ -11,6 +11,7 @@ from test_rollout_service import (
     write_group_irs,
 )
 
+from harborrl.rollout.harbor_job.reliability import RetryableRolloutFailure
 from harborrl.rollout.runtime import CleanupAdmission, CleanupRequiredError
 from harborrl.rollout.service import (
     GROUP_DIR,
@@ -74,9 +75,48 @@ def test_failed_and_cancelled_groups_do_not_silently_retry(tmp_path, status, fil
         service.register_run("run-1", MANIFEST)
         recovered = service.submit_group("run-1", request)
         assert recovered["status"] == status and recovered["error"] == "original reason"
+        assert "failure_code" not in recovered
         assert service.runs["run-1"].groups["group-0"].future is None
     finally:
         service.close()
+
+
+@pytest.mark.parametrize("error_type,failure_code", [
+    (RetryableRolloutFailure, "retryable_infrastructure"),
+    (RuntimeError, "non_retryable"),
+])
+@pytest.mark.parametrize("keep_running_record", [True, False])
+def test_failed_group_preserves_failure_code_after_restart(
+    tmp_path, error_type, failure_code, keep_running_record,
+):
+    request = group_request()
+
+    async def executor(*_):
+        raise error_type("original reason")
+
+    first = RolloutService(run_root=tmp_path, executor=executor)
+    try:
+        ready(first, tmp_path)
+        first.submit_group("run-1", request, wait=False)
+        first.runs["run-1"].groups[request["group_id"]].future.result(timeout=5)
+        original = first.group_status("run-1", request["group_id"])
+        assert original["status"] == "failed"
+        assert original["failure_code"] == failure_code
+    finally:
+        first.close()
+
+    directory = tmp_path / GROUP_DIR / "run-1/group-0"
+    assert read_json(directory / "failed.json") == original
+    if not keep_running_record:
+        (directory / "running.json").unlink()
+
+    second = RolloutService(run_root=tmp_path)
+    try:
+        assert second.register_run("run-1", MANIFEST)["recovered_groups"] == 1
+        assert second.group_status("run-1", "group-0") == original
+        assert second.submit_group("run-1", request) == original
+    finally:
+        second.close()
 
 
 @pytest.mark.parametrize("running_record", [False, True])

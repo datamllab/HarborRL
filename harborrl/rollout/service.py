@@ -531,6 +531,7 @@ class RolloutService:
                     created_at = running["created_at"]
                 group = GroupState(request, sha, status=status,
                                    result=record if status == "complete" else None,
+                                   failure_code=record.get("failure_code") if status == "failed" else None,
                                    error=record.get("error"), created_at=created_at or 0,
                                    started_at=record.get("started_at"),
                                    completed_at=record.get("completed_at"))

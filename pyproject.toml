@@ -31,6 +31,7 @@ prm = [
 sandbox = [
   "harbor==0.23.0; python_version >= '3.12'",
   "opensandbox==0.1.9; python_version >= '3.12'",
+  "floo-sandbox>=0.2; python_version >= '3.12'",
   "httpx>=0.27,<1",
 ]
 dev = [

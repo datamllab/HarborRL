@@ -1,0 +1,14 @@
+# Floo sandboxes; install harborrl[sandbox] in a Python 3.12+ runner.
+# The credential file (mode 600) holds a Floo API key. Bindings name
+# registry images Floo pulls for each task; see docs/sandbox-rollout.md.
+adapter: harborrl.rollout.harbor_job.environments.floo:FlooEnvironment
+domain: https://api.getfloo.com
+credential_file: /run/secrets/harborrl/floo-key
+max_live_instances: 2
+startup_concurrency: 1
+options:
+  app_name: harborrl
+  # org_id: your-org-id  # only for a personal key spanning organizations
+bindings:
+  - image: registry.example/project/task:locked-version
+    max_live_instances: 2

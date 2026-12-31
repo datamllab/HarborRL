@@ -39,7 +39,7 @@ def _heartbeat(pulse):
     os._exit(1)
 
 
-def _worker(config, channel, pulse, permits, prewarm, cancel_event=None):
+def _worker(config, channel, pulse, permits, prewarm, cancel_event=None, agent_gate=None):
     if config.watch_cancel and cancel_event is None:
         raise ValueError('cancellation monitoring requires a shared slot event')
     if os.name == 'posix':
@@ -53,6 +53,7 @@ def _worker(config, channel, pulse, permits, prewarm, cancel_event=None):
             redirect_stdout(stream), redirect_stderr(stream):
         print(f'[ROLLOUT] {config.node_id} pid={os.getpid()}')
         puller = RolloutPuller(config, inference_permits=permits)
+        puller.agent_gate = agent_gate
         if prewarm:
             _prewarm_transformers()
         channel.send('ready')
@@ -141,7 +142,12 @@ class _Slot:
         args = (replace(config, token=''), child, self.pulse, permits, prewarm)
         # A process event must be shared at spawn, never pickled into a task message.
         self.cancel_event = ctx.Event() if config.watch_cancel else None
-        if self.cancel_event is not None:
+        self.gate = None
+        if config.prepare_ahead or config.adaptive_rollout:
+            from .hub_supply import AgentGate
+            self.gate = AgentGate(ctx)
+            args += (self.cancel_event, self.gate)
+        elif self.cancel_event is not None:
             args += (self.cancel_event,)
         self.process = ctx.Process(target=_worker, name=config.node_id, args=args)
         self.thread = None
@@ -193,6 +199,7 @@ class RolloutPipeline:
         self.failed = False
         self.stop = threading.Event()
         self.workers = []
+        self.window = None
 
     def _fail(self, slot, reason):
         self.running = False
@@ -208,7 +215,15 @@ class RolloutPipeline:
                     raise RuntimeError('slot startup failed')
                 backoff = INITIAL_BACKOFF
                 while self.running:
-                    task = puller._pull_task()
+                    if self.window and not self.window.reserve(slot.gate, self.stop):
+                        break
+                    try:
+                        task = puller._pull_task() if self.running else None
+                        if task:
+                            self._execute_lease(slot, task)
+                    finally:
+                        if self.window:
+                            self.window.retire(slot.gate)
                     if not task:
                         if puller.last_pull_waited:
                             backoff = INITIAL_BACKOFF
@@ -217,15 +232,18 @@ class RolloutPipeline:
                         backoff = min(MAX_BACKOFF, backoff * 2)
                         continue
                     backoff = INITIAL_BACKOFF
-                    puller.current_task = task['task_id']
-                    try:
-                        with puller._watch_cancel(task['task_id'], slot.cancel_event):
-                            result, error = self._dispatch(slot, task)
-                            _report(puller, task['task_id'], result, error)
-                    finally:
-                        puller.current_task = None
         except Exception as exc:
             self._fail(slot, f'Hub or slot communication failed ({type(exc).__name__})')
+
+    def _execute_lease(self, slot, task):
+        puller = slot.puller
+        puller.current_task = task['task_id']
+        try:
+            with puller._watch_cancel(task['task_id'], slot.cancel_event):
+                result, error = self._dispatch(slot, task)
+                _report(puller, task['task_id'], result, error)
+        finally:
+            puller.current_task = None
 
     def _dispatch(self, slot, task):
         if not self.running:
@@ -252,7 +270,14 @@ class RolloutPipeline:
         permits = ctx.BoundedSemaphore(self.max_inference)
         root = Path(self.config.working_dir or tempfile.gettempdir())
         logs = Path(self.config.log_dir or root)
-        launch = 'rollout-' + uuid4().hex[:12]
+        pool = uuid4().hex
+        launch = 'rollout-' + pool[:12]
+        if self.config.prepare_ahead or self.config.adaptive_rollout:
+            from .hub_supply import MeasuredPermits, SamplingWindow
+            if self.config.adaptive_rollout:
+                permits = MeasuredPermits(ctx, permits)
+            self.window = SamplingWindow(self.slots, self.max_inference, self.config.prepare_ahead,
+                                         self.config.adaptive_rollout, permits)
         print(f'[ROLLOUT] {self.slots} slots, inference cap {self.max_inference}, logs {logs / launch}',
               flush=True)
         try:
@@ -266,6 +291,8 @@ class RolloutPipeline:
             for slot in self.workers:
                 if not self.running:
                     break
+                if self.window:
+                    slot.puller.sync_pool = pool
                 slot.thread = threading.Thread(target=self._serve, args=(slot,), daemon=True,
                                                name=slot.process.name)
                 slot.thread.start()
@@ -274,10 +301,14 @@ class RolloutPipeline:
                     if not slot.process.is_alive() or time.monotonic() - slot.pulse.value > HEARTBEAT_TIMEOUT:
                         self._fail(slot, 'process exited or heartbeat expired')
                         break
+                if self.window and self.running:
+                    self.window.tick(time.monotonic())
                 self.stop.wait(0.05)
         finally:
             self.running = False
             self.stop.set()
+            if self.window:
+                self.window.wake()
             self._drain()
         if self.failed:
             raise RuntimeError('rollout pipeline stopped after a slot failure')

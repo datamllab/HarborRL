@@ -78,18 +78,31 @@ def sampling_digest_for(max_output_tokens, stop=None):
     })
 
 
+class _HubGateway(Gateway):
+    # HTTP handlers have their own context. Legacy Hub batch IDs ('batch')
+    # do not encode a rollout number, so supply it at the request boundary.
+    def generate(self, token, payload):
+        with scope(rollout_id=self.rollout_id):
+            return super().generate(token, payload)
+
+
 class _LimitedBackend:
     """Share only generation permits across the worker's independent gateways."""
 
-    def __init__(self, backend, permits):
+    def __init__(self, backend, permits, gate=None, cancel=None):
         self.backend = backend
         self.permits = permits
+        self.gate = gate
+        self.cancel = cancel
 
     def count_tokens(self, converted):
         return self.backend.count_tokens(converted)
 
     def generate(self, converted, identity, response_id):
         with self.permits:
+            if self.gate is not None and (not self.gate.granted.value or self.gate.finished.value
+                                          or (self.cancel is not None and self.cancel.is_set())):
+                raise ValueError('generation outside active agent lease')
             return self.backend.generate(converted, identity, response_id)
 
 
@@ -116,8 +129,9 @@ class RolloutExecutor:
     """Run one rollout attempt request against a locally hosted gateway."""
 
     def __init__(self, *, run_root, task_path, profile, runner_python, source_dir,
-                 gateway_host=None, tracing=True, log=print, inference_permits=None):
+                 gateway_host=None, tracing=True, log=print, inference_permits=None, agent_gate=None):
         self.inference_permits = inference_permits
+        self.agent_gate = agent_gate
         self.invalid_tool_json = os.environ.get('HARBORRL_HUB_INVALID_TOOL_JSON', 'strict')
         if self.invalid_tool_json not in ('strict', 'verbatim_text'):
             raise ValueError('HARBORRL_HUB_INVALID_TOOL_JSON must be strict or verbatim_text')
@@ -226,16 +240,21 @@ class RolloutExecutor:
                     audited_raw_logprobs=audited, invalid_tool_json=self.invalid_tool_json)
 
         if self.inference_permits is not None:
-            backend = _LimitedBackend(backend, self.inference_permits)
+            backend = _LimitedBackend(backend, self.inference_permits, self.agent_gate, cancel_event)
 
         with stage('rollout.hub.gateway'):
             max_output_tokens = group_request.get('max_output_tokens', 8192)
-            gateway = Gateway(registry, backend, model=self.profile.get('model', 'policy'),
+            gateway = _HubGateway(registry, backend, model=self.profile.get('model', 'policy'),
                               profiling=group_request.get('profiling', {}).get('settings'),
                               profile_root=group_request.get('profiling', {}).get('root'),
                               max_output_tokens=max_output_tokens)
+            gateway.rollout_id = group_request.get('rollout_id')
             bind = '127.0.0.1' if self.gateway_host == '127.0.0.1' else '0.0.0.0'
             server = make_server(gateway, host=bind, port=0)
+            if self.agent_gate is not None:
+                # server_close must drain pending handlers before the supervisor
+                # can reuse this slot's gate or acknowledge a cancelled lease.
+                server.daemon_threads = False
             port = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, daemon=True,
                                       name=f'hub-gateway-{task_id}')
@@ -278,6 +297,7 @@ class RolloutExecutor:
                 max_output_tokens=max_output_tokens,
                 sandbox=sandbox,
                 **({'admission': admission} if admission is not None else {}),
+                **({'agent_gate': self.agent_gate} if self.agent_gate is not None else {}),
             )
             ir = asyncio.run(attempt if cancel_event is None else _cancellable_attempt(attempt, cancel_event))
             ir_path = attempt_root / 'trajectory.v2.json'

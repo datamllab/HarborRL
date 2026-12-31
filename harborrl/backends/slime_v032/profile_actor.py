@@ -3,6 +3,7 @@ import functools
 
 from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 
+from harborrl.backends.slime_v032.update_observer import UpdateObserver
 from harborrl.profiling import Span, emit_event, flush, profiled, scope
 from harborrl.profiling.config import environment
 from harborrl.profiling.detailed import device_capture
@@ -43,15 +44,20 @@ class ProfileActorMixin:
     def init(self, args, *positional, **kwargs):
         self._profile_rollout = None
         self._profile_settings = environment()
-        self._profile_disabled = self._profile_settings["rank_scope"] == "representative" and self._rank != 0
-        install_slime_logging()
-        install_slime_timers()
+        self._profile_disabled = (self._profile_settings['mode'] == 'off' or
+                                  (self._profile_settings['rank_scope'] == 'representative' and self._rank != 0))
+        if self._profile_settings['mode'] != 'off':
+            install_slime_logging()
+            install_slime_timers()
         with scope(role="actor", rank=self._rank, disabled=self._profile_disabled), Span("startup.actor"):
             with scope(disabled=False):
                 start_process_sampler()
             result = super().init(args, *positional, **kwargs)
             if not self._profile_disabled and getattr(self, "optimizer", None) is not None:
                 install_training_boundaries(self.optimizer)
+            # Rank coverage is independent of representative-only timeline profiling.
+            self._updates = UpdateObserver(self, args)
+            self._updates.install()
             return result
 
     def train(self, rollout_id, *args, **kwargs):
@@ -61,12 +67,12 @@ class ProfileActorMixin:
         with scope(role="actor", rank=self._rank, rollout_id=rollout_id, disabled=self._profile_disabled,
                    record_functions=selected):
             try:
-                with device_capture(rollout_id), Span("training.total"):
+                with self._updates.training(rollout_id), device_capture(rollout_id), Span("training.total"):
                     return super().train(rollout_id, *args, **kwargs)
             finally:
                 try:
                     import torch
-                    if torch.cuda.is_available():
+                    if not self._profile_disabled and torch.cuda.is_available():
                         emit_event("resource.actor", attributes={
                             "allocated_bytes": torch.cuda.memory_allocated(),
                             "reserved_bytes": torch.cuda.memory_reserved(),
@@ -87,7 +93,9 @@ class ProfileActorMixin:
         with scope(role="actor", rank=self._rank, rollout_id=self._profile_rollout,
                    disabled=self._profile_disabled), Span("training.weight_sync"):
             try:
-                return super().update_weights()
+                result = super().update_weights()
+                self._updates.synced()
+                return result
             finally:
                 flush()
 

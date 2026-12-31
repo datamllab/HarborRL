@@ -34,6 +34,51 @@ After recording creation, the runner starts one local SHA-256 read for that atte
 
 This can reduce time from readiness to installation. It leaves the readiness probe, authentication, retry cadence and deadlines intact. Each process owns its own attempt. No sandbox or checksum crosses attempts, and no model request starts early. Independent deletion evidence still gates capacity release.
 
+## Synchronous rollout performance
+
+### Hub workers
+
+Upgrade the Hub, worker and Runner together. Add these flags to the existing rollout worker command (`python -m harborrl.deployment.hub_client`) with its usual profile and deployment settings.
+
+```sh
+--rollout-slots 4 --max-inflight-inference 2 --prepare-ahead 1 --adaptive-rollout
+```
+
+Both features default off. Either enables cancellation monitoring and the synchronous pull route. It requires at least two slots and a Hub that supports `/pull/rollout_task/sync`. The Hub matches run, rollout, batch and locked policy before assignment. Each worker process still holds one lease through reporting. There is no extra slot or environment reuse. Shared sandbox deployments still require the same worker-owned `HARBORRL_SANDBOX_ADMISSION_DIR` and matching `HARBORRL_NATIVE_SANDBOX` on every slot.
+
+- `--prepare-ahead N` admits up to N extra preparations inside the slot budget, with `0 <= N < slots`. Without adaptation, the active agent limit is `min(slots - N, max_inflight)`. A fresh Trial waits at Harbor's `agent-start` hook. `agent-end` frees agent capacity while native verification and cleanup retain the slot and sandbox lease. The existing attempt timeout includes the wait.
+- `--adaptive-rollout` starts at one agent. Once per second it can add one when agents fill the window and the backend has headroom. Saturation, permit contention, request errors or 30 seconds without request progress halve the target. Existing agents drain normally. The ceiling is `min(slots, max_inflight)` and the process-shared generation semaphore still applies. Empty pulls keep long polling and backoff.
+
+### Sandbox installation
+
+The existing `offline_binary` upload remains the default offline path. Add `batch_install: true` inside that installation to combine remote checks around one upload. For a trusted image use this alternative sandbox configuration fragment, substituting the pinned version and lowercase SHA-256.
+
+```yaml
+batch_log_types: true
+installation:
+  mode: image_binary
+  binary: /opt/agents/claude
+  version: "1.2.3"
+  sha256: "<64 lowercase hex digits>"
+```
+
+The image path must be a regular, single-link file on a read-only mount under `/opt` (up to 512 MiB). Both optimized paths require Linux x86-64 glibc, Python 3 and a writable, symlink-free HOME path. Installation verifies the copy, sets mode 0755, atomically replaces the HOME-local executable and checks its version. Image checks run inside each sandbox, so the host probe reports a deferred check. Disable `overlap_binary_checksum` for this mode. Errors stop setup.
+
+`batch_log_types` is independent. Use it with stable, unmounted Linux logs on the managed OpenSandbox adapter. It pre-reads the SDK listing for `/logs/agent` and `/logs/verifier` and probes 2–64 unknown simple top-level names together. Harbor retains transfers, filtering, permissions and reward parsing. Nested paths and explicit user checks stay native. The extra listing can cost more than it saves on small directories. Adapters overriding `download_dir` must delegate to the managed implementation. No SDK patch is required.
+
+### Measure
+
+```sh
+python -m pytest -q -s tests/harborrl/test_rollout_supply.py::test_same_load_cli_pipeline
+harborrl profile inspect RUN_DIR
+```
+
+The CPU comparison keeps six synthetic attempts, four slots and one generation permit fixed and varies the preparation lead. It prints elapsed seconds and pairwise overlaps. It uses in-memory transport and simulated phase durations. For a production comparison keep the task list, policy, reward, slot and sandbox limits fixed and compare repeated rounds.
+
+In each rollout's JSON, `inference_activity` reports `union_sec`, `coverage` (0–1), `idle_sec`, `peak_concurrency` and seconds at each concurrency. `active_attempts` measures `rollout.attempt`, including admission and cleanup. The window is the union of `rollout.generation` spans, falling back to `rollout.total` then `iteration.rollout`. Cross-host timestamps need nearby synchronized clock references at both ends and remain estimates. Check `status` and `reasons` first. Partial figures describe observed intervals only. Missing or insufficient evidence leaves idle time null. Request coverage measures client request time, not GPU utilization.
+
+`inference_activity.local_attempt_window` uses one Runner's monotonic clock from the first attempt start to the last attempt end, including gaps. It reports the same request metrics and `active_attempts` within that local window. Check its own `status` and `reasons`. An observed window requires one identified worker and run, consistent batch and policy, paired spans and uniquely identified requests contained in their matching attempts. Missing evidence leaves local idle time and coverage unknown. This window excludes time outside the attempts and never fills in global coverage or idle time when clocks cannot be aligned.
+
 ## Qwen tool JSON on native Hub workers
 
 Set `HARBORRL_HUB_INVALID_TOOL_JSON=verbatim_text` in the environment of each live **rollout puller** before starting it. Keep the setting fixed across a run. The default is `strict`. Other values fail configuration. Actor settings and task or model payloads cannot enable this behavior. The switch applies to the worker's Qwen SGLang backend only.

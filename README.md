@@ -43,6 +43,7 @@ PY
 
 ## News
 
+- **2026-12-31** Marked the V2 stable baseline: multi-node GPU topology validation, strict update evidence, bounded synchronous rollout supply, and detailed rollout activity profiling.
 - **2026-12-10** Added detailed profiling to pinpoint wait times. Native Claude rollouts skip cost recording to avoid pricing lookup timeouts.
 - **2026-12-07** Added [continuous profiling](docs/profiling-completeness.md) for training and rollout: structured event streams, live per-rollout summaries, resource sampling, and optional PyTorch/SGLang traces and memory snapshots, configurable per training config.
 - **2026-11-24** Enabled [Hub training](docs/deployment.md#hub-training-with-remote-workers) with Docker and OpenSandbox workers.

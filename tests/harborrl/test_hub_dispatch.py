@@ -176,8 +176,9 @@ def cpu_probes(tmp_path, monkeypatch, events, failure):
         events.append('devices')
         return subprocess.CompletedProcess(command, 0, '\n'.join(map(str, range(8))), '')
 
-    def budget(required):
-        assert required == 8
+    def budget(required, *, devices, exact):
+        assert required == 8 and not exact
+        assert devices == list(map(str, range(8)))
         events.append('budget')
         return {'resource': 'visible GPU budget', 'ok': failure != 'budget'}
 

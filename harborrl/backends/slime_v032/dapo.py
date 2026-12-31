@@ -21,6 +21,8 @@ def loss_function(args, batch, logits, unused_reducer):
         raise ValueError('DAPO requires all response tokens, including truncations')
     loss = clipped_loss(current, old, advantages, torch.ones_like(current),
                         args.eps_clip, masks, epsilon_high=args.eps_clip_high)
+    from harborrl.backends.slime_v032.update_observer import observe_loss
+    observe_loss(advantages, masks)
     ratio = (current.detach() - old).exp()
     clipped = ((advantages > 0) & (ratio > 1 + args.eps_clip_high)) | (
         (advantages < 0) & (ratio < 1 - args.eps_clip))

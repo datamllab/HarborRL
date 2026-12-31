@@ -5,8 +5,20 @@ import sys
 from copy import deepcopy
 from dataclasses import asdict
 
+from harborrl.backends.slime_v032.versions import runtime_contract_id
+from harborrl.config import ROOT
 from harborrl.profiling.config import launch_environment
 
+GPU_ENV = {
+    "NUM_GPUS": "num_gpus",
+    "NUM_NODES": "num_nodes",
+    "GPUS_PER_NODE": "gpus_per_node",
+    "ACTOR_GPUS": "actor_gpus",
+    "ROLLOUT_GPUS": "rollout_gpus",
+    "TP_SIZE": "actor_tensor_parallel_size",
+    "ROLLOUT_NUM_GPUS_PER_ENGINE": "rollout_gpus_per_engine",
+    "HARBORRL_GPU_LAYOUT": "layout",
+}
 CONFIG_ENV = {
     "HF_CKPT": ("model", "checkpoint"),
     "REF_LOAD": ("model", "reference"),
@@ -21,12 +33,7 @@ CONFIG_ENV = {
     "N_SAMPLES": ("sampling", "group_size"),
     "ROLLOUT_MAX_RESPONSE_LEN": ("sampling", "max_tokens"),
     "ROLLOUT_MAX_CONTEXT_LEN": ("sampling", "max_context"),
-    "NUM_GPUS": ("deployment", "num_gpus"),
-    "ACTOR_GPUS": ("deployment", "actor_gpus"),
-    "ROLLOUT_GPUS": ("deployment", "rollout_gpus"),
-    "TP_SIZE": ("deployment", "actor_tensor_parallel_size"),
-    "ROLLOUT_NUM_GPUS_PER_ENGINE": ("deployment", "rollout_gpus_per_engine"),
-    "HARBORRL_GPU_LAYOUT": ("deployment", "layout"),
+    **{name: ("deployment", field) for name, field in GPU_ENV.items()},
     "HARBORRL_NATIVE_RUNNER_PYTHON": ("harbor", "python"),
     "HARBORRL_NATIVE_PROFILE": ("harness", "profile"),
     "HARBORRL_NATIVE_CATALOG": ("tasks", "catalog"),
@@ -42,6 +49,36 @@ CONFIG_ENV = {
 
 POLICY_ENV = 'HARBORRL_NATIVE_GENERATION_POLICY'
 WORKER_ENV = 'HARBORRL_NATIVE_TASK_WORKER_OVERRIDES'
+
+
+def slime_plan(config, python, backend_env):
+    """Shared Slime command, layout and environment for both schema-2 backends."""
+    environment = {
+        **launch_environment(config),
+        **{name: config[section][field] for name, (section, field) in CONFIG_ENV.items()
+           if field in config.get(section, {})},
+        'TRAIN_PYTHON': python,
+        'HARBORRL_EXECUTION_BACKEND': config['execution']['backend'],
+        'HARBORRL_NATIVE_SLIME_CONTRACT': runtime_contract_id(config['training']['backend_contract']),
+        'HARBORRL_CONSISTENCY': json.dumps(config['consistency'], sort_keys=True),
+        'HARBORRL_CONSISTENCY_MODE': config['consistency']['mode'],
+        'HARBORRL_SKIP_GLOBAL_CLEANUP': '1', 'SLIME_RAY_PLACEMENT_GPU_PROBE': '1',
+        **backend_env,
+    }
+    if config['training'].get('strict_update_check'):
+        environment['HARBORRL_STRICT_UPDATE_CHECK'] = '1'
+    if config['training'].get('final_pool_readback') or config['training'].get('strict_update_check'):
+        environment['HARBORRL_FINAL_POOL_READBACK'] = '1'
+    if config['training']['resume'] is not None:
+        environment['RESUME_LOAD'] = config['training']['resume']
+    layout = config['deployment']['layout']
+    return {
+        'config': config,
+        'command': [python, '-m', 'harborrl.platform.native_train'],
+        'training_command': ['bash', str(ROOT / 'harborrl/platform/slime_train.sh')],
+        'environment': {key: str(value) for key, value in environment.items()},
+        'layout': {'mode': layout, 'offload': layout == 'colocate'},
+    }
 
 
 def _generation_policy(raw, sampling):
@@ -64,8 +101,6 @@ def launch_plan(config):
 
 
 def _resolve(config, settings, python):
-    from harborrl.backends.slime_v032.versions import runtime_contract_id
-    from harborrl.config import ROOT
     from harborrl.config.native import load_profile, validate
     from harborrl.math_registry import select_math
     from harborrl.tasks.locks import strict_json
@@ -91,58 +126,43 @@ def _resolve(config, settings, python):
             raise ValueError('sandbox lifecycle must cover setup, agent, verifier and cleanup budgets')
         for entry in entries:
             task_binding(sandbox, entry['path'])
-    c = config
     try:
         overrides = strict_json(settings.get(WORKER_ENV, '{}'))
-        valid_workers = set(c['harbor']['workers'])
+        valid_workers = set(config['harbor']['workers'])
         if (not isinstance(overrides, dict) or any(not isinstance(key, str) or not isinstance(value, str) or value not in valid_workers
                                                    for key, value in overrides.items())):
             raise ValueError
     except (TypeError, ValueError) as exc:
         raise ValueError(f'invalid {WORKER_ENV}') from exc
     environment = {
-        **launch_environment(config),
-        **{name: c[section][field] for name, (section, field) in CONFIG_ENV.items()},
         'DATASET': selection.task.id, 'ALGO': selection.algorithm.id,
         'HARNESS_OPTION': f"native-{selection.harness.id.replace('_', '-')}",
-        'TRAIN_PYTHON': python,
         'HARBORRL_STRUCTURED_LAUNCH': '1', 'HARBORRL_VERIFY_POLICY_POOL': '1',
-        'HARBORRL_SKIP_GLOBAL_CLEANUP': '1', 'SLIME_RAY_PLACEMENT_GPU_PROBE': '1',
-        'PYTORCH_CUDA_ALLOC_CONF': ('max_split_size_mb:2048' if c['deployment']['layout'] == 'colocate'
+        'PYTORCH_CUDA_ALLOC_CONF': ('max_split_size_mb:2048' if config['deployment']['layout'] == 'colocate'
                                     else 'max_split_size_mb:2048,expandable_segments:True'),
-        'HARBORRL_EXECUTION_BACKEND': 'harbor_job',
         'HARBORRL_NATIVE_ROLLOUT': '1',
-        'HARBORRL_NATIVE_SLIME_CONTRACT': runtime_contract_id(c['training']['backend_contract']),
-        'HARBORRL_NATIVE_RUNNER_WORKERS': json.dumps(c['harbor']['workers']),
+        'HARBORRL_NATIVE_RUNNER_WORKERS': json.dumps(config['harbor']['workers']),
         WORKER_ENV: json.dumps(overrides, sort_keys=True),
         POLICY_ENV: json.dumps(policy, sort_keys=True),
-        'HARBORRL_NATIVE_AUDITED_LOGPROBS': str(int(c['gateway']['audited_raw_logprobs'])),
+        'HARBORRL_NATIVE_AUDITED_LOGPROBS': str(int(config['gateway']['audited_raw_logprobs'])),
         'HARBORRL_NATIVE_DRAIN_TIMEOUT': '30',
         'WANDB_ENABLE': '0',
-        'HARBORRL_CONSISTENCY': json.dumps(c['consistency'], sort_keys=True),
-        'HARBORRL_CONSISTENCY_MODE': c['consistency']['mode'],
     }
-    environment['HARBORRL_NATIVE_RUNNER_TRANSPORT'] = c['harbor'].get('runner_transport', 'ssh')
-    if 'dynamic_sampling_max_extra_groups' in c['sampling']:
-        environment['HARBORRL_NATIVE_DYNAMIC_SAMPLING_MAX_EXTRA_GROUPS'] = c['sampling']['dynamic_sampling_max_extra_groups']
-    if c['training'].get('seed') is not None:
-        environment['HARBORRL_TRAINING_SEED'] = c['training']['seed']
-    if c['training'].get('resume') is not None:
-        environment['RESUME_LOAD'] = c['training']['resume']
+    environment['HARBORRL_NATIVE_RUNNER_TRANSPORT'] = config['harbor'].get('runner_transport', 'ssh')
+    if 'dynamic_sampling_max_extra_groups' in config['sampling']:
+        environment['HARBORRL_NATIVE_DYNAMIC_SAMPLING_MAX_EXTRA_GROUPS'] = config['sampling']['dynamic_sampling_max_extra_groups']
+    if config['training'].get('seed') is not None:
+        environment['HARBORRL_TRAINING_SEED'] = config['training']['seed']
     if sandbox is not None:
         environment['HARBORRL_NATIVE_SANDBOX'] = json.dumps(sandbox, sort_keys=True)
     components = selection.asdict()
-    plan = {'config': config, 'math': components,
+    plan = {**slime_plan(config, python, environment), 'math': components,
             'native_tasks': task_identity(config, entries, components, profile, policy, overrides, sandbox),
-            'command': [python, '-m', 'harborrl.platform.native_train'],
-            'environment': {key: str(value) for key, value in environment.items()},
-            'training_command': ['bash', str(ROOT / 'harborrl/platform/slime_train.sh')],
             'required_services': ['GPU Ray / SGLang / Messages Gateway',
                                   'Sandbox / Harbor runner' if sandbox else 'external CPU Harbor Docker workers'],
             'launcher': f"native {selection.harness.display_name} → Messages Gateway → "
                         f"{selection.task.display_name} verifier → "
-                        f"{selection.algorithm.display_name}",
-            'layout': {'mode': config['deployment']['layout'], 'offload': config['deployment']['layout']=='colocate'}}
+                        f"{selection.algorithm.display_name}"}
     return plan, entries
 
 
@@ -176,7 +196,7 @@ def replay_catalog(plan):
     return entries
 
 
-def field_usage():
+def field_usage(config=None):
     """Account for every schema-2 field, including non-environment consumers."""
     usage = {}
     from harborrl.profiling.config import DEFAULTS as PROFILING_DEFAULTS
@@ -184,6 +204,8 @@ def field_usage():
     from harborrl.consistency.config import DEFAULTS
     usage.update({f'consistency.{key}': ['environment:HARBORRL_CONSISTENCY'] for key in DEFAULTS})
     for name, (section, field) in CONFIG_ENV.items():
+        if config is not None and field not in config[section]:
+            continue
         usage.setdefault(f"{section}.{field}", []).append(f"environment:{name}")
     usage.update({
         "execution.backend": ["schema:harbor_job"],
@@ -193,6 +215,8 @@ def field_usage():
         "harbor.version": ["preflight:worker runtime version"],
         "training.backend_contract": ["environment:HARBORRL_NATIVE_SLIME_CONTRACT", "preflight:backend hooks"],
         "training.seed": ["environment:HARBORRL_TRAINING_SEED"],
+        "training.strict_update_check": ["environment:HARBORRL_STRICT_UPDATE_CHECK"],
+        "training.final_pool_readback": ["environment:HARBORRL_FINAL_POOL_READBACK"],
         "training.export_hf": ["run_environment:SAVE_HF"],
         "training.resume": ["environment:RESUME_LOAD"],
         "harbor.workers": ["environment:HARBORRL_NATIVE_RUNNER_WORKERS", "preflight:worker probe"],

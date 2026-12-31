@@ -4,6 +4,45 @@
 
 任务选择和采样参数保存在训练 YAML 中。机器角色、解释器、端口和共享路径参见[部署示例](../../examples/native)。显式指定的部署文件优先于当前目录的 `deployment.yaml`。两者均未提供时，启动器使用本地嵌入模式。
 
+## 两台 GPU 主机同步训练同一模型
+
+在仓库根目录预览 [text_math 双机各 8 卡配置](../../examples/math/train-2x8.yaml)或原生训练示例。下列命令只生成计划，无需 Ray 地址、GPU 或在线服务。
+
+```bash
+harborrl train examples/math/train-2x8.yaml --dry-run
+harborrl train examples/native/train_qwen_native.yaml --dry-run \
+  --set deployment.layout=colocate --set deployment.num_nodes=2 --set deployment.gpus_per_node=8 \
+  --set deployment.num_gpus=16 --set deployment.actor_gpus=16 --set deployment.rollout_gpus=16 \
+  --set sampling.groups_per_batch=8
+```
+
+原生示例使用仓库中的 Linux 任务锁。若本地权限位或路径格式有差异，请用 `--set "tasks.catalog=$catalog"` 指向已核对的[本地任务目录清单](#portable-tasks)。正式训练前替换示例模型路径和原生网关摘要。
+
+训练 schema 2 省略两个拓扑字段时沿用单机行为。显式配置时两个字段都要填正整数，`num_nodes` 支持 1、2 或 4。多机要求 `colocate` 且 `num_gpus = actor_gpus = rollout_gpus = num_nodes × gpus_per_node`。同一作业在同一批卡上交替生成和同步更新模型。每机卡数须能分别被 actor TP 和每个 rollout 引擎的卡数整除。示例传给 Slime 的是 `--actor-num-nodes 2 --num-gpus-per-node 8 --actor-num-gpus-per-node 8 --rollout-num-gpus 16`，每机两个四卡引擎。
+
+- `harbor_job` 与 `text_math` 均可用嵌入模式、本地 GPU 目标和 `embedded` rollout。用相同配置运行 `harborrl doctor` 后，去掉 `--dry-run`，**只在 GPU Head 上执行一次** `harborrl train`。不支持 service、SSH 训练目标、双机 split 或异构 GPU 节点。
+- 原生受管 Hub 也可用 `--deployment FILE --submit-hub`，搭配 `http_pull` 和 `hub_pull`。Head 上只安排一个 GPU 拉取端，目标池条目和 `gpu_target.expected_gpus` 都填**本机 8 卡**。Hub 向外部执行器分发 rollout 任务，仍使用训练器的推理池。保留 `HARBORRL_HUB_SERVING_ENDPOINT` 等既有 Hub 设置。其他 GPU 目标用于独立作业。分配完成后由 GPU 拉取端执行实机预检。
+- 预先准备作业独占的 Ray 集群。在 Head 作业或 GPU 拉取端的进程环境中设置 `RAY_ADDRESS` 为确切的 GCS `host:port`。不接受 YAML 地址、`auto`、`local` 或 Ray Client URL。两机须具备一致的 Slime、Megatron、Ray、SGLang 和 HarborRL 环境，NCCL 与推理路由互通，代码、模型、输入和输出按相同路径共享。设置 `SLIME_DIR`，单独部署 Megatron 时还需 `MEGATRON_DIR`。此例要求 Head 上的 PyTorch 恰好可见 8 张卡。驱动在 Slime 分配资源前核实所在 Head，要求恰好两台活跃 GPU 主机，卡数和 Ray 加速器标签一致。离线节点和纯 CPU 节点不计。HarborRL 不创建集群，也不负责排除其他作业。
+- 若集群启用了 token 认证，在 GPU 作业环境中设置 `RAY_AUTH_MODE=token` 和绝对路径 `HOME`。Ray 自行读取该目录下的默认令牌文件。不要在计划或启动覆盖项中传递认证模式、主目录、令牌值或自定义令牌路径。
+
+## 四机训练和更新验证
+
+[原生四机各 8 卡示例](../../examples/native/train-4x8.yaml)同步训练 3 轮，每轮 4 组，每组 2 条轨迹。32 张卡采用 `colocate`，TP4 限于机内，PP 和 CP 均为 1，DP8，每机两个四卡引擎。启动器拒绝模型预设中冲突的并行参数。原生和 `text_math` 均支持该拓扑。使用嵌入式本地目标，或原生受管 Hub。只运行一个驱动，`expected_gpus` 填本机的 8。
+
+准备与当前目录匹配的任务锁，核对示例路径和摘要。可用下列命令离线预览严格模式。
+
+```bash
+harborrl train examples/native/train-4x8.yaml --dry-run \
+  --set "tasks.catalog=$catalog" --set training.strict_update_check=true
+```
+
+实机启动前，在已分配的 Head 上对同一配置和覆盖项运行 `harborrl doctor`。准备就绪后，训练命令去掉 `--dry-run`。Hub 提交端检查冻结计划，获分配的 GPU 执行器负责实机预检。四机使用已认证的独占 Ray 集群，在 GPU 作业中设置 `RAY_AUTH_MODE=token`、绝对路径 `HOME` 和 `RAY_TMPDIR`。Head 的 `SLIME_HOST_IP` 和 `RAY_ADDRESS` 主机部分均填本机内网 IPv4。每个节点在 Ray 启动前配置自己的接口、Ray 本地目录和 Slime 地址。驱动不会把 Head 的节点设置或认证信息下发给各节点。各机以同一路径共享运行目录。实际连接必须恰有四个不同的活跃节点，包含驱动所在的唯一 Head，加速器标签一致，不接受额外纯 CPU 节点。Slime 路由必须属于已核验成员，端口范围为 1024–65535。四机 Hub 使用实际路由，忽略静态推理端点覆盖。
+
+默认指标模式在 `RUN_DIR` 下写入 `updates/<轮次>/batch.json`、`rank-*.json` 和 `summary.json`，时间线仅记录代表 rank 时也采集各 rank 的更新证据。`varying_groups` 统计实际入选轨迹奖励有差异的组数。非零优势词元来自真实损失和掩码，TP 副本一致后每个 DP 分片只计一次。无法观测的值为 `null`。分别查看梯度范数范围、optimizer 调用及成功次数、连续无信号步数 `no_signal_streak`、覆盖范围和策略版本。仅凭 optimizer 成功或版本推进无法证明参数有效更新。默认不抽样参数，也不额外回读末轮引擎。
+
+- `--set training.final_pool_readback=true` 在末轮同步和 KV 恢复后、引擎销毁前回读一次。查询管理器、成员、健康和版本共用 30 秒 Ray 等待预算。只有全体成员健康、版本一致且比最近一次推理快照更新，才发布到 `policy-pool.json` 及其历史。能够观测到更新器版本时还须与其一致。中间版本不补写。
+- `--set training.strict_update_check=true` 自动开启末轮回读，关闭 profiling 时也生效。当前支持每轮一步、PP=CP=1 的同步原生 GRPO，不支持 critic、评估或释放训练 actor。每个 rank 紧贴 `optimizer.step` 前后抽样至多 8192 个本地持有的模型参数元素。`active_changed` 统计同一位置既有非零梯度又发生变化的元素数。只有各轮 rank 和 TP/DP 覆盖完整、版本吻合、训练信号非零、每个 rank 都有交集且末轮回读匹配，最后一轮摘要才会给出 `verified_update=true`。该结论仅覆盖抽样。缺少分片接口、证据不全或出现 `no_signal` 时，严格验证不能通过，进程返回非零。验证不会跳过优化器步骤、检查点或同步。`text_math` 支持默认统计和可选回读。
+
 <a id="environment-check"></a>
 
 ## 按角色检查环境
@@ -205,7 +244,7 @@ harborrl train "$CONFIG" --deployment "$DEPLOYMENT" --dry-run
 - 设置 `manager.mode: hub`。为 `manager.hub_url` 指定可达的非回环 HTTP(S) 源地址，端口与 `manager.hub_port` 匹配，且与控制端口、网关端口各不相同。通过 `manager.run_token_file` 和各拉取器的 `--token-file` 提供同一私密令牌（非空可打印 ASCII，文件 POSIX 权限 `0600`）。令牌内容不得写入命令行、YAML 或 JSON。使用受保护的直连网络，客户端不跟随重定向。
 - **调度**要求 `rollout.provider: hub_pull`、`rollout.workers: []`、`gpu_target.transport: http_pull` 和 `gpu_target.ssh: null`。不配置 `gpu_target.provision`、`manager.gateway_shards` 或 `manager.gateway_hosts`。`manager.gpu_pool` 中对应成员的 `id`、`transport`、`source_dir`、`train_python`、`expected_gpus`、`environment_file` 须与目标一致。将该成员的 `pull_url` 设为 `manager.hub_url`。
 - **存储**要求 `storage.mode: shared_fs`，且 `manager_writable`、`gpu_writable`、`worker_writable` 均为真。持久化的 `storage.run_root` 须与 `output.root` 相同。提交端和 GPU 节点须在 `gpu_target.source_dir` 挂载同一份可信检出。各读取端以相同绝对路径访问部署文件、清单、任务和智能体配置。GPU 解释器须与 `gpu_target.train_python` 一致。
-- **推理服务**要求在提交端和 GPU 执行器显式指定 `HARBORRL_HUB_SERVING_ENDPOINT`。两端使用同一可达的非回环推理池 HTTP(S) 源地址，不含路径或凭据。可用环境变量或 `gpu_target.environment_file` 指向的共享 JSON 对象设置，未指定该文件时使用 `HARBORRL_HUB_ENV_FILE`。受管启动器从计划确定 Hub URL、令牌路径、模型、摘要及采样上限。
+- **推理服务**在四机时使用已核验的 Slime 路由。单机和双机要求在提交端和 GPU 执行器显式指定 `HARBORRL_HUB_SERVING_ENDPOINT`。两端使用同一可达的非回环推理池 HTTP(S) 源地址，不含路径或凭据。可用环境变量或 `gpu_target.environment_file` 指向的共享 JSON 对象设置，未指定该文件时使用 `HARBORRL_HUB_ENV_FILE`。受管启动器从计划确定 Hub URL、令牌路径、模型、摘要及采样上限。
 
 将 `RUN_ID`、`RUN_NAME`、`RUN_DIR` 和 `HARBORRL_HUB_RUN_ID` 留给管理器设置。环境变量和 JSON 中均不得设置 `HARBORRL_ROLLOUT_SERVICE_URL`、`HARBORRL_HUB_TASK_PATH_MAP` 或明文 `HARBORRL_HUB_TOKEN`。若设置 `HARBORRL_ROLLOUT_MODE`，其值必须为 `hub`。设置冲突、锁变化或未指定提交参数时，受管训练会拒绝启动，不会隐式回退到本机训练。
 

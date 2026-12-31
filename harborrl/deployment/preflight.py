@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from harborrl.config.gpu import local_gpus
 from harborrl.deployment import remote
 from harborrl.deployment.schema import destination, training_conflicts
 
@@ -104,6 +105,10 @@ def _local_runner():
     return run, test
 
 
+def gpu_indices(stdout):
+    return sorted({line.strip() for line in stdout.splitlines() if line.strip().isdigit()})
+
+
 def gpu_checks(plan, deployment, *, hub_worker=False):
     """Probes that need a live GPU machine; the dispatcher reruns them.
 
@@ -181,15 +186,20 @@ def gpu_checks(plan, deployment, *, hub_worker=False):
 
     started = time.monotonic()
     gpu_list = execute("nvidia-smi --query-gpu=index --format=csv,noheader")
-    visible = len({line.strip() for line in gpu_list.stdout.splitlines() if line.strip().isdigit()})
-    required = config["deployment"]["num_gpus"]
-    checks.append(_check(
+    devices = gpu_indices(gpu_list.stdout)
+    topology = config["deployment"]
+    required = local_gpus(topology)
+    field = "gpus_per_node" if "gpus_per_node" in topology else "num_gpus"
+    inventory = _check(
         "gpu_target", machine, "gpu_target.expected_gpus",
-        gpu_list.returncode == 0 and visible >= gpu["expected_gpus"] >= required,
-        f"{visible} visible GPUs (returncode {gpu_list.returncode}), "
-        f"gpu_target.expected_gpus={gpu['expected_gpus']}, deployment.num_gpus={required}",
+        gpu_list.returncode == 0 and len(devices) >= gpu["expected_gpus"] >= required,
+        f"{len(devices)} visible GPUs (returncode {gpu_list.returncode}), "
+        f"gpu_target.expected_gpus={gpu['expected_gpus']}, deployment.{field}={required}",
         hint="check CUDA visibility and the GPU allocation before training",
-        duration_ms=(time.monotonic() - started) * 1000))
+        duration_ms=(time.monotonic() - started) * 1000)
+    if gpu['transport'] != 'ssh':
+        inventory['gpu_indices'] = devices
+    checks.append(inventory)
     return checks
 
 

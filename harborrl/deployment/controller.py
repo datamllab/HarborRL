@@ -329,6 +329,8 @@ def dispatch_service(plan, deployment, *, checks):
     if manager.get("mode") == "hub":
         raise ValueError('Hub submission requires --submit-hub')
     config = plan["config"]
+    if config.get("deployment", {}).get("num_nodes", 1) > 1:
+        raise ValueError('service dispatch does not support multi-node training')
     root = new_run_root(storage["run_root"])
     root.mkdir(parents=True, mode=0o700)
     run_id = root.name

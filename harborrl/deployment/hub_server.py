@@ -159,6 +159,8 @@ class HubManager:
         self._available = threading.Condition(self.lock)
         self._changed = threading.Condition(self.lock)
         self._waiters = 0
+        self._sync_waiters = 0
+        self._sync_leases = 0
         self._stopped = threading.Event()
 
         # Initialize GPU pool from config
@@ -174,6 +176,10 @@ class HubManager:
                 self.gpu_pool[gpu.id] = gpu
 
         self._recover()
+        # Unreported assignments (including cancellation and restart) still own
+        # their leases. Recovered requests have no provable round, so fail closed.
+        self._outstanding = {t.task_id: None for t in self.rollout_tasks.values()
+                             if t.worker_id is not None and not t.report_digest}
         # Start scheduler thread
         self.scheduler_running = True
         self.scheduler_thread = threading.Thread(
@@ -569,7 +575,10 @@ class HubManager:
                     self._ready[task.task_id] = task
                     if run:
                         run.rollout_tasks.append(task.task_id)
-                self._available.notify(len(new))
+                if self._sync_waiters:
+                    self._available.notify_all()
+                else:
+                    self._available.notify(len(new))
             return replies
 
     def _wait(self, condition, predicate, wait_s):
@@ -587,21 +596,55 @@ class HubManager:
         finally:
             self._waiters -= 1
 
-    def pull_rollout_task(self, worker_id: str, *, wait_s=0) -> Optional[dict]:
-        """Claim the oldest ready slot exactly once, without scanning history."""
+    @staticmethod
+    def _round(task):
+        request = task.request
+        key = (task.run_id, request.get('rollout_id'), request.get('batch_id'), request.get('policy_version'))
+        if any(type(part) not in (int, str) or not str(part).strip() for part in key):
+            return None
+        return key
+
+    def _ready_task(self, pool):
+        if not self._ready:
+            return None
+        if pool is None and not self._sync_leases:
+            return next(iter(self._ready.values()))
+        # Match before the durable assignment, under the same lock as report.
+        # A pool stays in one batch. Other pools may serve unrelated runs.
+        active = [self.rollout_tasks[key] for key, owner in self._outstanding.items()
+                  if pool or owner]
+        for task in self._ready.values():
+            batch = self._round(task)
+            if pool and batch is None:
+                raise HubError(400, 'invalid_request', 'synchronous pull requires a locked round')
+            if all(self._round(other) == batch for other in active
+                   if task.run_id == other.run_id or self._outstanding[other.task_id] == pool):
+                return task
+        return None
+
+    def pull_rollout_task(self, worker_id: str, *, wait_s=0, pool=None) -> Optional[dict]:
+        """Claim the oldest eligible ready slot exactly once, without scanning history."""
         if not isinstance(worker_id, str):
             raise HubError(400, 'invalid_request', 'invalid rollout worker_id')
+        if pool is not None and (not isinstance(pool, str) or len(pool) != 32 or not pool.isalnum()):
+            raise HubError(400, 'invalid_request', 'invalid synchronous rollout pool')
         with self._available:
-            self._wait(self._available, lambda: bool(self._ready), wait_s)
-            if not self.scheduler_running or not self._ready:
+            self._sync_waiters += pool is not None
+            try:
+                self._wait(self._available, lambda: self._ready_task(pool) is not None, wait_s)
+            finally:
+                self._sync_waiters -= pool is not None
+            task = self._ready_task(pool)
+            if not self.scheduler_running or task is None:
                 return None
-            task = next(iter(self._ready.values()))
             try:
                 self._event('assign', run_id=task.run_id, task_id=task.task_id, worker_id=worker_id)
             except OSError:
                 self._available.notify()
                 raise
             self._ready.pop(task.task_id)
+            self._outstanding[task.task_id] = pool
+            self._sync_leases += pool is not None
             task.status = 'assigned'
             task.worker_id = worker_id
             task.assigned_at = time.time()
@@ -632,6 +675,10 @@ class HubManager:
                               report_digest=signature, reported_at=time.time())
                 self._journal.append(self.reports_path, record)
                 self._finish_rollout(task, record, signature)
+                sync = self._outstanding.pop(task_id, None) is not None
+                self._sync_leases -= sync
+                if sync or self._sync_waiters:
+                    self._available.notify_all()
                 self._changed.notify_all()
             return {'task_id': task_id, 'acknowledged': True}
 
@@ -761,10 +808,12 @@ def make_hub_server(hub_manager: HubManager, host: str = "0.0.0.0", port: int = 
                 elif path == ROLLOUT_CAPABILITIES:
                     return self.reply(200, {'max_batch_size': MAX_BATCH_SIZE, 'max_wait_s': MAX_WAIT_S})
 
-                elif path == "/pull/rollout_task":
+                elif path in ('/pull/rollout_task', '/pull/rollout_task/sync'):
                     worker_id = self.headers.get("X-Worker-ID", "")
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     options = {'wait_s': query['wait_s'][0]} if 'wait_s' in query else {}
+                    if path.endswith('/sync'):
+                        options['pool'] = self.headers.get('X-Rollout-Pool', '')
                     task = hub_manager.pull_rollout_task(worker_id, **options)
                     if task is None:
                         return self.reply(204, {})

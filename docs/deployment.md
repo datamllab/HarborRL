@@ -4,6 +4,45 @@
 
 Keep task selection and sampling in the training YAML. Use the [deployment examples](../examples/native) for machine roles, interpreters, ports and shared paths. An explicit deployment takes priority over the working directory's `deployment.yaml`. With neither, the launcher uses embedded-local placement.
 
+## One synchronous job on two GPU nodes
+
+Preview [text_math on 2 × 8 GPUs](../examples/math/train-2x8.yaml) or the native example from the checkout. These commands only build plans. They need no Ray address, GPUs or running services.
+
+```bash
+harborrl train examples/math/train-2x8.yaml --dry-run
+harborrl train examples/native/train_qwen_native.yaml --dry-run \
+  --set deployment.layout=colocate --set deployment.num_nodes=2 --set deployment.gpus_per_node=8 \
+  --set deployment.num_gpus=16 --set deployment.actor_gpus=16 --set deployment.rollout_gpus=16 \
+  --set sampling.groups_per_batch=8
+```
+
+The native command assumes the checked-in Linux task lock matches local file modes and paths. For a different checkout, use a reviewed [local catalog](#portable-tasks) with `--set "tasks.catalog=$catalog"`. Replace the example model paths and native gateway digests before live training.
+
+In schema 2, omit both topology fields for the historical single node. Otherwise set both positive integers. `num_nodes` supports 1, 2 or 4. Multiple nodes require `colocate` and `num_gpus = actor_gpus = rollout_gpus = num_nodes × gpus_per_node`. One Slime job alternates generation and synchronized updates of one model on the same cards. Actor TP and GPUs per rollout engine must each divide the local count. Here Slime receives `--actor-num-nodes 2 --num-gpus-per-node 8 --actor-num-gpus-per-node 8 --rollout-num-gpus 16`. Each host runs two four-GPU engines.
+
+- For `harbor_job` and `text_math`, use embedded mode with a local GPU target and embedded rollout. Run `harborrl doctor` with the same configuration, then `harborrl train` **once on the GPU head**, omitting `--dry-run`. Service/SSH training targets, split placement and heterogeneous GPU nodes are unsupported.
+- Native managed Hub also supports `--deployment FILE --submit-hub` with `http_pull` and `hub_pull`. Assign one GPU puller on the head. Its pool entry and `gpu_target.expected_gpus` each describe the **local 8**. The Hub dispatches external rollout tasks against the trainer's serving pool. Keep the existing `HARBORRL_HUB_SERVING_ENDPOINT` and Hub settings. Additional GPU targets represent independent jobs. The worker performs live checks after assignment.
+- Provision an isolated Ray cluster beforehand. Set `RAY_ADDRESS` to its exact GCS `host:port` in the head job or GPU puller's environment only. YAML, `auto`, `local` and Ray Client URLs are unsupported. Both hosts need the same pinned Slime, Megatron, Ray, SGLang and HarborRL environments, reachable NCCL and serving routes, and identical shared paths for code, model, inputs and output. Set `SLIME_DIR` and, for a separate checkout, `MEGATRON_DIR`. Check that PyTorch sees exactly eight GPUs on the head in this example. The driver checks the connected head and exactly two active GPU hosts with matching GPU counts and Ray accelerator labels before Slime placement. Dead and CPU-only nodes do not count. HarborRL does not create the cluster or reserve it against other jobs.
+- On a token-authenticated cluster, set `RAY_AUTH_MODE=token` and an absolute `HOME` in the GPU job. Ray reads its default token file there. Keep the mode, home, tokens and custom token paths out of plans and launcher overrides.
+
+## Four GPU nodes and update verification
+
+The [4 × 8 native example](../examples/native/train-4x8.yaml) uses three synchronous rollouts of four groups with two trajectories each. All 32 GPUs are colocated. TP4 stays on one host, PP and CP are both 1, DP is 8 and each host runs two four-GPU engines. The launcher rejects conflicting preset flags. Both native and `text_math` support this placement. Use embedded/local or the native managed Hub arrangement above, with one driver and `expected_gpus` set to 8.
+
+Supply a reviewed catalog for this checkout and replace the example paths and digests. Preview the strict configuration offline with the following command.
+
+```bash
+harborrl train examples/native/train-4x8.yaml --dry-run \
+  --set "tasks.catalog=$catalog" --set training.strict_update_check=true
+```
+
+For live use, run `harborrl doctor` on the allocated head with the same file and overrides. Omit `--dry-run` from training only when ready. Hub submission checks the frozen plan and the assigned GPU worker performs live checks. Four nodes require an authenticated, dedicated Ray cluster. Set `RAY_AUTH_MODE=token`, absolute `HOME` and `RAY_TMPDIR` in the GPU job. On the head use its private IPv4 address for `SLIME_HOST_IP` and the host part of `RAY_ADDRESS`. Configure local interface selection, Ray storage and Slime addresses on each node before Ray starts. The driver does not distribute its own node settings or credentials. Keep the run directory shared at the same path. The connected cluster must have exactly four distinct live nodes including the driver head and one common accelerator label. Extra CPU-only nodes are rejected. The live Slime router must be on a verified member at port 1024–65535. Four-node Hub uses that route and ignores static serving endpoint overrides.
+
+The default metrics driver writes `updates/<rollout>/batch.json`, `rank-*.json` and `summary.json` under `RUN_DIR` even with representative timeline profiling. `varying_groups` counts accepted groups with different trajectory rewards. Nonzero advantage tokens come from the actual masked loss, summed once per DP shard after TP agreement. Missing values are `null`. Read `grad_norm_min`, `grad_norm_max`, optimizer call and success counts, `no_signal_streak`, coverage and policy versions separately. Optimizer success and version progression alone cannot establish an update. The default adds no final engine RPC or parameter snapshots.
+
+- `--set training.final_pool_readback=true` reads all managed engines once after the last sync and KV restore, before disposal. A 30-second Ray wait budget covers lookup, membership, health and version. Only a healthy, unanimous advance over the last serving snapshot is published to `policy-pool.json` and its history. The version must match the observed updater when available. No intermediate versions are synthesized.
+- `--set training.strict_update_check=true` includes that readback even with profiling off. It requires synchronous native GRPO with one optimizer step per rollout, PP=CP=1, no critic, evaluation or actor release. Each rank samples at most 8,192 owned model elements immediately around `optimizer.step`. `active_changed` counts positions that both changed and had a nonzero gradient. Only full rank and TP/DP coverage, aligned versions, positive signal, intersecting changes on every rank in every rollout and a matching final readback allow `verified_update=true` in the last summary. This is sampled evidence. Missing shard APIs, missing evidence or `no_signal` prevent verification and result in a nonzero exit. Strict checks do not skip optimizer steps, checkpoints or syncs. `text_math` supports the statistics and optional readback only.
+
 <a id="environment-check"></a>
 
 ## Check the environment by role
@@ -203,7 +242,7 @@ Use a trusted manager and clients on the same HarborRL release. Set `CONFIG` and
 - Set `manager.mode: hub`. Use a reachable non-loopback HTTP(S) origin for `manager.hub_url` with `manager.hub_port` distinct from the control and gateway ports. Supply the same private token via `manager.run_token_file` and each puller's `--token-file` (nonempty printable ASCII, POSIX mode `0600`). Keep its contents out of arguments, YAML and JSON. Use a protected direct connection. Clients do not follow redirects.
 - **Placement** requires `rollout.provider: hub_pull`, `rollout.workers: []`, `gpu_target.transport: http_pull` and `gpu_target.ssh: null`. Omit `gpu_target.provision`, `manager.gateway_shards` and `manager.gateway_hosts`. In `manager.gpu_pool`, match the target's `id`, `transport`, `source_dir`, `train_python`, `expected_gpus` and `environment_file`. Set that member's `pull_url` to `manager.hub_url`.
 - **Storage** requires `storage.mode: shared_fs` with `manager_writable`, `gpu_writable` and `worker_writable` all true. Match persistent `storage.run_root` to `output.root`. Mount the same trusted checkout at `gpu_target.source_dir` on the submitter and GPU node. Keep the deployment, catalog, tasks and profiles at identical absolute paths for all readers. The GPU interpreter must match `gpu_target.train_python`.
-- **Serving** requires an explicit `HARBORRL_HUB_SERVING_ENDPOINT` on the submitter and GPU worker. Use the same reachable, non-loopback HTTP(S) origin as the serving pool, without a path or credentials. Set it in the environment or in the shared JSON object named by `gpu_target.environment_file` (otherwise `HARBORRL_HUB_ENV_FILE`). The managed launcher derives the Hub URL, token path, model, digests and sampling limits from the plan.
+- **Serving** uses the verified Slime router on four nodes. Single- and two-node runs require an explicit `HARBORRL_HUB_SERVING_ENDPOINT` on the submitter and GPU worker. Use the same reachable, non-loopback HTTP(S) origin as the serving pool, without a path or credentials. Set it in the environment or in the shared JSON object named by `gpu_target.environment_file` (otherwise `HARBORRL_HUB_ENV_FILE`). The managed launcher derives the Hub URL, token path, model, digests and sampling limits from the plan.
 
 Leave `RUN_ID`, `RUN_NAME`, `RUN_DIR` and `HARBORRL_HUB_RUN_ID` to the manager. Remove `HARBORRL_ROLLOUT_SERVICE_URL`, `HARBORRL_HUB_TASK_PATH_MAP` and inline `HARBORRL_HUB_TOKEN` from both the environment and JSON. If set, `HARBORRL_ROLLOUT_MODE` must be `hub`. Conflicting settings, changed locks or a missing submission flag stop a managed launch. There is no implicit local fallback.
 

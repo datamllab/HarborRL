@@ -45,7 +45,7 @@ def validate_sandbox(cfg, *, base=None):
                 'adapter': 'harborrl.rollout.harbor_job.environments.opensandbox:ManagedOpenSandboxEnvironment',
                 'options': {}, 'installation': None}
     # Keep existing runtime digests stable when the deployment omits either switch.
-    switches = {'overlap_binary_checksum', 'overlap_lifecycle_fsync'}
+    switches = {'overlap_binary_checksum', 'overlap_lifecycle_fsync', 'batch_log_types'}
     if not isinstance(cfg, dict) or not required <= set(cfg) or set(cfg) - required - defaults.keys() - switches:
         raise ValueError('invalid sandbox configuration fields')
     cfg = {**defaults, **copy.deepcopy(cfg)}
@@ -90,22 +90,30 @@ def validate_sandbox(cfg, *, base=None):
                 raise ValueError('duplicate sandbox task digest binding')
             task_digests.update(digests)
         images.add(binding['image'])
-    if type(cfg.get('overlap_lifecycle_fsync', False)) is not bool:
-        raise ValueError('overlap_lifecycle_fsync must be boolean')
+    for switch in ('overlap_lifecycle_fsync', 'batch_log_types'):
+        if type(cfg.get(switch, False)) is not bool:
+            raise ValueError(f'{switch} must be boolean')
     install = cfg['installation']
     overlap = cfg.get('overlap_binary_checksum', False)
     if type(overlap) is not bool or (overlap and install is None):
         raise ValueError('overlap_binary_checksum must be boolean and requires offline installation when enabled')
     if install is None:
         return cfg
-    if not isinstance(install, dict) or set(install) != {'mode', 'version', 'binary', 'sha256'}:
+    if not isinstance(install, dict) or set(install) - {'batch_install'} != {'mode', 'version', 'binary', 'sha256'}:
         raise ValueError('installation requires mode, version, binary, sha256')
-    if (install['mode'] != 'offline_binary' or not isinstance(install['version'], str)
+    if (install['mode'] not in ('offline_binary', 'image_binary') or not isinstance(install['version'], str)
+            or type(install.get('batch_install', False)) is not bool
             or not re.fullmatch(r'\d+\.\d+\.\d+', install['version'])
             or not isinstance(install['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', install['sha256'])
             or not isinstance(install['binary'], str) or not install['binary']):
         raise ValueError('invalid pinned offline binary installation')
-    install['binary'] = deployment_path(install['binary'])
+    if install['mode'] == 'image_binary':
+        from harborrl.harnesses.agent_install import checked_path
+        checked_path(install['binary'], image=True)
+        if overlap or 'batch_install' in install:
+            raise ValueError('overlap_binary_checksum and batch_install require offline_binary')
+    else:
+        install['binary'] = deployment_path(install['binary'])
     return cfg
 
 

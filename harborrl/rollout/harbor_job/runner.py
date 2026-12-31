@@ -64,7 +64,7 @@ def probe():
 async def execute(request, emit, read_command):
     profiling = request.get('profiling', {})
     with scope(root=profiling.get('root'), settings=profiling.get('settings'), role='runner',
-               identity=request['identity']), Span('rollout.runner'):
+               identity=request['identity'], rollout_id=profiling.get('rollout_id')), Span('rollout.runner'):
         try:
             return await _execute(request, emit, read_command)
         finally:
@@ -140,7 +140,10 @@ async def _execute(request, emit, read_command):
     trial = await Trial.create(config)
     trial_id = str(trial.id)
     publish(root / "binding.json", {"identity": identity.to_dict(), "harbor_trial_id": trial_id})
-    emit({"type": "prepared", "trial_id": trial_id})
+    gate = asyncio.Event() if request.get('agent_gate') is True else None
+    if gate is not None and not {'agent-start', 'agent-end'} <= {e.value for e in TrialEvent}:
+        raise ValueError('gated sampling requires Harbor agent hooks')
+    emit({"type": "prepared", "trial_id": trial_id, **({'agent_gate': True} if gate else {})})
     if (await read_command()).get("command") != "run":
         raise ValueError("expected run handshake before starting trial")
 
@@ -163,6 +166,9 @@ async def _execute(request, emit, read_command):
         # Each event is an independent atomic record; never serialize config credentials.
         publish(root / "events" / (event.event.value + ".json"), record)
         emit(record)
+        if gate is not None and record['event'] == 'agent-start':
+            # The monitor remains the sole stdin reader, including while parked.
+            await gate.wait()
 
     hook_names = {event.value.lower().replace('-', '_') for event in TrialEvent}
     if not {'tool_call_start', 'tool_call_end'} <= hook_names:
@@ -187,9 +193,9 @@ async def _execute(request, emit, read_command):
     async def monitor():
         while not running.done():
             command = await read_command()
-            if command.get("command") in ("cancel", "eof"):
-                running.cancel()
-                return
+            if gate is not None and not gate.is_set() and command.get('command') == 'agent':
+                gate.set()
+                continue
             running.cancel()
             return
 

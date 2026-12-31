@@ -8,7 +8,7 @@ import subprocess
 from harborrl.deployment.remote import ssh_command
 from harborrl.deployment.schema import _ssh_spec
 
-from .presets import defaults, merge
+from .presets import check_answers
 
 SCRIPT = '''import json, sys
 from transformers import AutoTokenizer
@@ -20,16 +20,12 @@ print('HARBORRL_FINGERPRINT=' + json.dumps({'tokenizer_digest': a, 'template_dig
 
 
 def prepare_model(answers, output_directory, *, timeout=90):
-    from .presets import check_answers
-    check_answers(answers, output_directory)
-    t, d = defaults(answers["preset"], output_directory)
-    t = merge(t, answers.get("training", {}))
-    d = merge(d, answers.get("deployment", {}))
+    training, deployment = check_answers(answers, output_directory)
     local = answers.get("local_environment", {})
-    target = d["gpu_target"]
+    target = deployment["gpu_target"]
     source = local.get("source_dir", target["source_dir"])
     python = local.get("python", target["train_python"])
-    checkpoint = t["model"]["checkpoint"]
+    checkpoint = training["model"]["checkpoint"]
     if not all(isinstance(v, str) and v.strip() for v in (source, python, checkpoint)):
         raise ValueError("Select the checkpoint directory, GPU source directory and Python interpreter before Prepare model.")
     command = [python, "-c", SCRIPT, checkpoint]

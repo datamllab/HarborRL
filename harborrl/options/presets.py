@@ -4,6 +4,8 @@ from copy import deepcopy
 from pathlib import Path
 
 from harborrl.config import ROOT
+from harborrl.config.gpu import TOPOLOGY_FIELDS, local_gpus
+from harborrl.config.native import UPDATE_OPTIONS
 from harborrl.consistency.config import DEFAULTS as CONSISTENCY_DEFAULTS
 from harborrl.profiling.config import DEFAULTS as PROFILING_DEFAULTS
 from harborrl.deployment.schema import destination, embedded_local
@@ -28,10 +30,12 @@ def merge(base, override, path=""):
         raise TypeError(f"{path or 'answers'} must be a mapping")
     result = deepcopy(base)
     for key, value in override.items():
-        if key not in base:
+        if (key not in base and not (path == "training.deployment." and key in TOPOLOGY_FIELDS)
+                and not (path == "training.training." and key in UPDATE_OPTIONS)):
             raise ValueError(f"unknown field: {path}{key}")
-        result[key] = (merge(base[key], value, f"{path}{key}.")
-                       if isinstance(base[key], dict) and base[key] else deepcopy(value))
+        default = base.get(key)
+        result[key] = (merge(default, value, f"{path}{key}.")
+                       if isinstance(default, dict) and default else deepcopy(value))
     return result
 
 
@@ -84,22 +88,20 @@ def check_answers(answers, output_directory):
         raise ValueError("answers_version must be 1")
     preset = answers.get("preset")
     training, deployment = defaults(preset, output_directory)
-    merge(training, answers.get("training", {}), "training.")
-    merge(deployment, answers.get("deployment", {}), "deployment.")
+    training = merge(training, answers.get("training", {}), "training.")
+    deployment = merge(deployment, answers.get("deployment", {}), "deployment.")
     if "local_environment" in answers:
         if preset != "embedded-local":
             raise ValueError("local_environment requires Local mode")
         merge({"source_dir": str(ROOT), "python": sys.executable}, answers["local_environment"], "local_environment.")
+    return training, deployment
 
 
 def build_configs(answers, output_directory):
-    check_answers(answers, output_directory)
+    training, deployment = check_answers(answers, output_directory)
     preset = answers["preset"]
-    training, deployment = defaults(preset, output_directory)
     t = answers.get("training", {})
     d = answers.get("deployment", {})
-    training = merge(training, t, "training.")
-    deployment = merge(deployment, d, "deployment.")
     if "local_environment" in answers:
         environment = {"source_dir": str(ROOT), "python": sys.executable, **answers["local_environment"]}
         deployment["manager"].update(source_dir=environment["source_dir"], controller_python=environment["python"])
@@ -127,7 +129,7 @@ def build_configs(answers, output_directory):
                 raise ValueError(f"training.{section}.{field} conflicts with deployment.{other_section}.{other_field}")
     count = training["deployment"]["num_gpus"]
     if "expected_gpus" not in d.get("gpu_target", {}):
-        deployment["gpu_target"]["expected_gpus"] = count
+        deployment["gpu_target"]["expected_gpus"] = local_gpus(training["deployment"])
     if training["deployment"]["layout"] == "colocate":
         for field in ("actor_gpus", "rollout_gpus"):
             if field not in t.get("deployment", {}):

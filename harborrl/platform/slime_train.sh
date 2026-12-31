@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Native-only HarborRL training launcher for the official Slime v0.3.2 backend.
+# HarborRL native and text_math launcher for the official Slime v0.3.2 backend.
 #
 # Required environment (normally provided by `harborrl train --config ...`):
 #   SLIME_DIR, ROLLOUT_PROMPT_DATA, HF_CKPT, REF_LOAD, MODEL_ARGS_FILE,
 #   RUN_DIR, CKPT_ROOT, NUM_GPUS, ACTOR_GPUS, ROLLOUT_GPUS, TP_SIZE,
 #   ROLLOUT_NUM_GPUS_PER_ENGINE, HARBORRL_GPU_LAYOUT,
 #   HARBORRL_NATIVE_SLIME_CONTRACT
+# Explicit topology: NUM_NODES and GPUS_PER_NODE. Keep all three GPU totals.
+# A live multi-node driver additionally requires RAY_ADDRESS in the job environment.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -25,19 +27,22 @@ SLIME_DIR="$(cd "${SLIME_DIR}" && pwd)"
 MODEL_ARGS_FILE="${MODEL_ARGS_FILE:-qwen3-8B}"
 MODEL_ARGS_PATH="${SLIME_DIR}/scripts/models/${MODEL_ARGS_FILE}.sh"
 [ -f "${MODEL_ARGS_PATH}" ] || die "MODEL_ARGS_FILE=${MODEL_ARGS_FILE} not found at ${MODEL_ARGS_PATH}"
+[[ "${NUM_NODES+x}" == "${GPUS_PER_NODE+x}" ]] || die "Set NUM_NODES and GPUS_PER_NODE together"
+NUM_NODES="${NUM_NODES-1}"
+GPUS_PER_NODE="${GPUS_PER_NODE-${NUM_GPUS-}}"
+# Check before shell arithmetic and keep the model preset from changing placement.
+for name in NUM_GPUS ACTOR_GPUS ROLLOUT_GPUS TP_SIZE ROLLOUT_NUM_GPUS_PER_ENGINE NUM_NODES GPUS_PER_NODE; do
+  [[ "${!name-}" =~ ^[1-9][0-9]*$ ]] || die "${name} must be a positive integer"
+  readonly "${name}"
+done
+readonly HARBORRL_GPU_LAYOUT HARBORRL_EXECUTION_BACKEND HARBORRL_NATIVE_SLIME_CONTRACT RAY_ADDRESS DRY_RUN
+readonly RAY_AUTH_MODE HOME RAY_TMPDIR SLIME_HOST_IP HARBORRL_FINAL_POOL_READBACK HARBORRL_STRICT_UPDATE_CHECK
+for name in HARBORRL_FINAL_POOL_READBACK HARBORRL_STRICT_UPDATE_CHECK; do
+  [[ "${!name-0}" =~ ^[01]$ ]] || die "${name} must be 0 or 1"
+done
 # shellcheck disable=SC1090
 source "${MODEL_ARGS_PATH}"
 
-NUM_GPUS="${NUM_GPUS:?NUM_GPUS required}"
-ACTOR_GPUS="${ACTOR_GPUS:?ACTOR_GPUS required}"
-ROLLOUT_GPUS="${ROLLOUT_GPUS:?ROLLOUT_GPUS required}"
-TP_SIZE="${TP_SIZE:?TP_SIZE required}"
-ROLLOUT_NUM_GPUS_PER_ENGINE="${ROLLOUT_NUM_GPUS_PER_ENGINE:?ROLLOUT_NUM_GPUS_PER_ENGINE required}"
-for value in "${NUM_GPUS}" "${ACTOR_GPUS}" "${ROLLOUT_GPUS}" "${TP_SIZE}" "${ROLLOUT_NUM_GPUS_PER_ENGINE}"; do
-  [[ "${value}" =~ ^[1-9][0-9]*$ ]] || die "GPU counts must be positive integers: ${value}"
-done
-(( ACTOR_GPUS % TP_SIZE == 0 )) || die "ACTOR_GPUS must be divisible by TP_SIZE"
-(( ROLLOUT_GPUS % ROLLOUT_NUM_GPUS_PER_ENGINE == 0 )) || die "ROLLOUT_GPUS must be divisible by ROLLOUT_NUM_GPUS_PER_ENGINE"
 RUN_DIR="${RUN_DIR:?RUN_DIR required}"
 CKPT_ROOT="${CKPT_ROOT:-${RUN_DIR}/checkpoints}"
 ROLLOUT_PROMPT_DATA="${ROLLOUT_PROMPT_DATA:?ROLLOUT_PROMPT_DATA required}"
@@ -111,9 +116,9 @@ OPT_ARGS=(
 )
 
 PARALLEL_ARGS=(
-  --actor-num-nodes 1
-  --num-gpus-per-node "${NUM_GPUS}"
-  --actor-num-gpus-per-node "${ACTOR_GPUS}"
+  --actor-num-nodes "${NUM_NODES}"
+  --num-gpus-per-node "${GPUS_PER_NODE}"
+  --actor-num-gpus-per-node "$(( ACTOR_GPUS / NUM_NODES ))"
   --rollout-num-gpus "${ROLLOUT_GPUS}"
   --tensor-model-parallel-size "${TP_SIZE}"
   --sequence-parallel
@@ -184,11 +189,11 @@ TRAIN_ARGS=(
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 "${TRAIN_PYTHON}" -m harborrl.backends.slime_v032.placement "${TRAIN_ARGS[@]}"
 ENTRY=("${SLIME_DIR}/train.py")
-if [[ "${HARBORRL_PROFILING_MODE:-off}" != "off" ]]; then
+if [[ "${HARBORRL_PROFILING_MODE:-off}" != "off" || "${HARBORRL_FINAL_POOL_READBACK:-0}" == 1 || "${HARBORRL_STRICT_UPDATE_CHECK:-0}" == 1 ]]; then
   ENTRY=(-m harborrl.platform.profile_train)
 elif [[ "${HARBORRL_CONSISTENCY_MODE:-off}" != "off" ]]; then
   ENTRY=(-m harborrl.consistency.train)
-elif [[ -n "${HARBORRL_HUB_ENV_FILE:-}" || -n "${HARBORRL_HUB_URL:-}" ]]; then
+elif [[ "${NUM_NODES}" != 1 || -n "${HARBORRL_HUB_ENV_FILE:-}" || -n "${HARBORRL_HUB_URL:-}" ]]; then
   ENTRY=(-m harborrl.platform.hub_train)
 fi
 GUARD_ARGS=(

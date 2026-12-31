@@ -47,6 +47,8 @@ def loss_function(args, batch, logits, unused_reducer):
     teacher = torch.cat(batch['teacher_log_probs'])
     mask = torch.cat(batch['loss_masks'])
     loss = weighted_sampled_opd_loss(current, behavior, teacher, weights, mask)
+    from harborrl.backends.slime_v032.update_observer import observe_loss
+    observe_loss(teacher.detach() - behavior.detach(), mask)
     valid_weights = weights * mask.to(weights.dtype)
     return loss, {
         'opd_surrogate_loss': loss.detach(),

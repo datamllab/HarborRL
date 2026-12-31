@@ -60,11 +60,16 @@ def _source_audit(root):
 
 def dispatch(plan, *, doctor_only=False, submit_hub=False, hub_assignment=None):
     deployment = (plan.get("deployment") or {}).get("config")
+    hub = _hub_plan(plan)
     if doctor_only:
         checks = doctor(plan)
+        topology = plan['config']['deployment']
+        if not hub and topology.get('num_nodes', 1) > 1 and all(check['ok'] for check in checks):
+            from harborrl.platform.preflight import ray_doctor
+            checks.append(ray_doctor(topology))
         explicit = plan.get("deployment", {}).get("source", "embedded-local") != "embedded-local"
         print(json.dumps({"checks": checks,
-                          "scope": "Hub plan and task locks only. Live checks run on the assigned GPU node." if _hub_plan(plan)
+                          "scope": "Hub plan and task locks only. Live checks run on the assigned GPU node." if hub
                           else ("deployment topology, " if explicit else "")
                           + ("math config, locked tasks, training " if
                              plan['config']['execution']['backend'] == 'text_math' else
@@ -76,13 +81,13 @@ def dispatch(plan, *, doctor_only=False, submit_hub=False, hub_assignment=None):
 
     doctor_started = time.perf_counter()
     overlay = {}
-    if _hub_plan(plan) or submit_hub or hub_assignment is not None:
+    if hub or submit_hub or hub_assignment is not None:
         from harborrl.deployment import controller
         from harborrl.deployment.hub_dispatch import HubAssignment, checked_plan, rollout_environment
         from harborrl.platform import preflight
 
         try:
-            if not _hub_plan(plan) or (submit_hub and hub_assignment is not None):
+            if not hub or (submit_hub and hub_assignment is not None):
                 raise ValueError('conflicting Hub role or deployment')
             if submit_hub:
                 return controller.dispatch_hub(plan, deployment)
@@ -126,11 +131,10 @@ def dispatch(plan, *, doctor_only=False, submit_hub=False, hub_assignment=None):
             source = _source_audit(root)
     environment = run_environment(plan, root, catalog_path, prompt_path)
     environment.update(overlay)
+    target = local_target(plan, environment=environment)
     launch = {"plan": plan, "run_dir": str(root), "source": source,
               "materialized_catalog": str(catalog_path), "prompt_data": str(prompt_path)}
     publish(root / "launch.json", launch)
-
-    target = local_target(plan, environment=environment)
     publish(root / "effective-config.json", effective_config(plan, environment, target.env, source, checks))
     if hub_assignment is not None:
         # Preflight and materialization can take time. Recheck cancellation at launch.

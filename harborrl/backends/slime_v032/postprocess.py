@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Sequence
 
 from harborrl.backends.slime_v032.scheduling import uses_math_groups
 from harborrl.profiling import profiled
@@ -24,32 +25,60 @@ REQUIRED_FIELDS = (
 def _finite_scalar(value):
     try:
         return math.isfinite(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
 def _integer_scalar(value):
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return int(number) if math.isfinite(number) and number.is_integer() else None
 
 
+def _validate_raw_rewards(data, count):
+    # Slime retains the full vector for global statistics. Partition entries
+    # are row positions in that vector, not sample IDs or trajectory IDs.
+    raw = data['raw_reward']
+    if any(not _finite_scalar(value) for value in raw):
+        raise ValueError('nonfinite native reward')
+    if 'partition' not in data and 'local_raw_reward' not in data:
+        if len(raw) != count:
+            raise ValueError('native rollout data fields have mismatched sample counts')
+        return
+    positions, local = data.get('partition'), data.get('local_raw_reward')
+    if positions is None or local is None:
+        raise ValueError('native shards require both partition and local_raw_reward')
+    if getattr(positions, 'ndim', None) == 1 and hasattr(positions, 'tolist'):
+        positions = positions.tolist()
+    if not isinstance(positions, Sequence) or isinstance(positions, (str, bytes, bytearray)):
+        raise ValueError('native partition must be a sequence of row indices')
+    if (len(positions) != count or isinstance(local, (str, bytes, bytearray))
+            or not hasattr(local, '__len__') or len(local) != count):
+        raise ValueError('native rollout data fields have mismatched sample counts')
+    seen = set()
+    for row, position in enumerate(positions):
+        if hasattr(position, 'item'):
+            position = position.item()
+        if type(position) is not int or not 0 <= position < len(raw) or position in seen:
+            raise ValueError(f'invalid native partition index at row {row}')
+        seen.add(position)
+        if not _finite_scalar(local[row]) or float(local[row]) != float(raw[position]):
+            raise ValueError(f'local_raw_reward is nonfinite or disagrees with partition at row {row}')
+
+
 def _validate_rollout_data(args, rollout_id, rollout_data):
     """Slime ``--rollout-data-postprocess-path`` hook; fail closed on drift."""
-    missing = [field for field in REQUIRED_FIELDS if field not in rollout_data]
+    missing = [field for field in REQUIRED_FIELDS if rollout_data.get(field) is None]
     if missing:
         raise ValueError(f"native rollout data is missing standard fields: {missing}")
     count = len(rollout_data["tokens"])
-    fields = (
-        "response_lengths", "rewards", "raw_reward", "truncated", "sample_indices",
-        "rollout_ids", "loss_masks", "rollout_log_probs", "rollout_mask_sums",
-    )
-    if any(len(rollout_data[field]) != count for field in fields):
+    if any(len(rollout_data[field]) != count for field in REQUIRED_FIELDS if field != 'raw_reward'):
         raise ValueError("native rollout data fields have mismatched sample counts")
     if count < 1:
         raise ValueError("native rollout data is empty")
+    _validate_raw_rewards(rollout_data, count)
     teacher = rollout_data.get('teacher_log_probs')
     algorithm = os.environ.get('HARBORRL_MATH_ALGORITHM', 'grpo')
     if algorithm == 'opd':
@@ -97,8 +126,7 @@ def _validate_rollout_data(args, rollout_id, rollout_data):
             raise ValueError('OPD teacher token scores are invalid or misaligned')
         if any(not _finite_scalar(value) for value in logprobs):
             raise ValueError("nonfinite native rollout logprob")
-        if (not _finite_scalar(rollout_data["rewards"][index])
-                or not _finite_scalar(rollout_data["raw_reward"][index])):
+        if not _finite_scalar(rollout_data["rewards"][index]):
             raise ValueError("nonfinite native reward")
         if mask_sum is None or mask_sum < 1 or mask_sum < sum(1 for flag in mask if flag):
             raise ValueError("invalid native rollout mask sum")

@@ -106,7 +106,9 @@ def rollout_environment(plan, deployment, *, run_id=None):
     if not isinstance(extra, dict):
         raise ValueError('Hub environment file must be a JSON object')
     endpoint = 'HARBORRL_HUB_SERVING_ENDPOINT'
-    settings[endpoint] = schema._plain_origin(os.environ.get(endpoint) or extra.get(endpoint), endpoint)
+    # Four-node Slime chooses a live router after Ray placement. It is unknown to the submitter.
+    if config['deployment'].get('num_nodes') != 4:
+        settings[endpoint] = schema._plain_origin(os.environ.get(endpoint) or extra.get(endpoint), endpoint)
     identity = {'RUN_ID': run_id, 'RUN_NAME': run_id, 'HARBORRL_HUB_RUN_ID': run_id,
                 'RUN_DIR': str(Path(deployment['storage']['run_root']) / 'training' / run_id) if run_id else None}
     for source in (extra, os.environ):

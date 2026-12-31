@@ -386,6 +386,7 @@ def test_rollout_hook_locks_policy_version_and_keeps_groups_atomic(tmp_path, mon
     monkeypatch.setenv("RUN_DIR", str(run_dir))
     args = SimpleNamespace(
         rollout_batch_size=2, n_samples_per_prompt=2, rollout_max_response_len=128,
+        harborrl_update_id='observation',
     )
     events = []
 
@@ -411,6 +412,9 @@ def test_rollout_hook_locks_policy_version_and_keeps_groups_atomic(tmp_path, mon
     assert output.metrics["native_trajectory_count"] == 4.0
     assert output.metrics["native_turn_count"] == 7.0
     assert output.metrics["native_policy_version"] == "7"
+    assert output.metrics['native_varying_group_count'] == 1
+    observed = json.loads((run_dir / 'updates/000003/batch.json').read_text())
+    assert (observed['groups'], observed['varying_groups'], observed['tokens'], observed['version']) == (2, 1, 14, '7')
     assert [len(group) for group in output.samples] == [4, 3]
     rollout_ids = {sample.rollout_id for group in output.samples for sample in group}
     assert rollout_ids == {12, 13, 14, 15}

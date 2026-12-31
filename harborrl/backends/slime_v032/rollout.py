@@ -18,6 +18,7 @@ from harborrl.backends.slime_v032 import dynamic_sampling
 from harborrl.backends.slime_v032.scheduling import trajectory_ids, validate_native_schedule
 from harborrl.backends.slime_v032.versions import lock_policy_version
 from harborrl.export.native import export_training_batch
+from harborrl.platform.ray_cluster import router_endpoint
 from harborrl.rollout.runtime import (
     RolloutRuntimeConfig,
     cancel_and_wait,
@@ -49,7 +50,7 @@ def sampling_params(args):
 
 def runtime_config_from_args(args):
     """Map Slime runtime args onto the extracted rollout core config."""
-    endpoint = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    endpoint = router_endpoint(args)
     engine_count = int(args.rollout_num_gpus) // int(args.rollout_num_gpus_per_engine)
     limit = max(1, int(args.sglang_server_concurrency) * engine_count)
     return RolloutRuntimeConfig.from_environment(
@@ -62,6 +63,13 @@ def slime_tokenizer_loader(args):
     from slime.utils.processing_utils import load_tokenizer
 
     return lambda: load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
+
+
+async def _embedded_runtime(config, args):
+    instance = await runtime(config, tokenizer_loader=slime_tokenizer_loader(args))
+    if getattr(args, 'harborrl_ray_hosts', None):
+        instance.backend.engine_hosts = args.harborrl_ray_hosts
+    return instance
 
 
 def group_index_of(group):
@@ -108,7 +116,7 @@ async def generate_group(args, group, sampling_params_, rollout_id, evaluation=F
         "stop": stop,
     }))
     config = runtime_config_from_args(args)
-    runtime_ = await runtime(config, tokenizer_loader=slime_tokenizer_loader(args))
+    runtime_ = await _embedded_runtime(config, args)
     from harborrl.rollout.generations import ACTIVE_GENERATION
     context = ACTIVE_GENERATION.get()
     if context is None:
@@ -154,7 +162,7 @@ async def prepare_service_policy(args):
     client = RolloutServiceClient(
         os.environ["HARBORRL_ROLLOUT_SERVICE_URL"], os.environ["RUN_ID"],
         token)
-    router = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    router = router_endpoint(args)
     # Policy lifecycle (§7): the GPU job publishes its serving endpoint, then
     # the manager admits the version the complete pool actually serves. The
     # manager never opens a version some engine has not reached yet.
@@ -251,8 +259,9 @@ async def hub_policy_version(args, expected=None):
     from harborrl.backends.slime_v032.rollout_service_client import fetch_pool_states
     from harborrl.platform.policy_pool import publish_pool, validate_pool
 
-    router = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-    states = await asyncio.to_thread(fetch_pool_states, router)
+    router = router_endpoint(args)
+    members = getattr(args, 'harborrl_ray_hosts', None)
+    states = await asyncio.to_thread(fetch_pool_states, router, **({'members': members} if members else {}))
     if expected is None:
         published = await asyncio.to_thread(publish_pool, states)
         locked = lock_policy_version(args)
@@ -276,7 +285,7 @@ class HubDispatchConfig(NamedTuple):
                     temperature=1.0, top_p=1.0, top_k=-1)
 
 
-def hub_dispatch_config():
+def hub_dispatch_config(args=None):
     """Resolve worker settings once for a journaled Hub rollout."""
     from harborrl.backends.slime_v032.hub_rollout_client import HubRolloutError
 
@@ -293,7 +302,13 @@ def hub_dispatch_config():
     def _hub_setting(name, default=None):
         return os.environ.get(name) or _extra.get(name) or default
 
-    serving_endpoint = _hub_setting("HARBORRL_HUB_SERVING_ENDPOINT")
+    if getattr(args, 'actor_num_nodes', 1) == 4 or getattr(args, 'harborrl_ray_hosts', None):
+        try:
+            serving_endpoint = router_endpoint(args)
+        except (AttributeError, ValueError):
+            raise HubRolloutError('invalid serving router for this allocation') from None
+    else:
+        serving_endpoint = _hub_setting("HARBORRL_HUB_SERVING_ENDPOINT")
     hf_ckpt = _hub_setting("HARBORRL_HUB_HF_CKPT")
     if not serving_endpoint or not hf_ckpt:
         raise HubRolloutError(
@@ -324,7 +339,7 @@ async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, con
     from harborrl.backends.slime_v032.rollout_service_client import service_group_request
 
     client = client_from_environment()
-    config = config or hub_dispatch_config()
+    config = config or hub_dispatch_config(args)
     options, sandbox, timeout = config
     if not math.isfinite(timeout) or timeout <= 0:
         raise HubRolloutError('HARBORRL_HUB_ROLLOUT_TIMEOUT_S must be finite and positive')
@@ -529,6 +544,7 @@ def collect_metrics(batch, *, policy_version=None):
     ]
     metrics = {
         "native_group_count": float(len(batch.groups)),
+        "native_varying_group_count": float(sum(len({u.reward for u in g.trajectories}) > 1 for g in batch.groups)),
         "native_trajectory_count": float(len(rewards)),
         "native_response_tokens": float(sum(unit.token_count for group in batch.groups for unit in group.trajectories)),
         "native_turn_count": float(sum(
@@ -572,6 +588,8 @@ def generate_rollout(
         with Span("rollout.export"):
             batch = export_training_batch(
                 irs, group_size=expected_size, rollout_id_base=rollout_id * batch_size)
+        from harborrl.backends.slime_v032.update_observer import record_batch
+        record_batch(args, rollout_id, batch)
         metrics = collect_metrics(batch, policy_version=version)
         metrics.update(extra_metrics or {})
         emit_event("rollout.metrics", attributes=metrics)
@@ -588,7 +606,7 @@ def generate_rollout(
             if dispatch is None:
                 if os.environ.get('HARBORRL_ROLLOUT_SERVICE_URL') or not hub_rollout_enabled():
                     raise ValueError('native dynamic sampling requires Hub dispatch')
-                config = hub_dispatch_config()
+                config = hub_dispatch_config(args)
                 sampling = config.sampling(args)
                 version = await hub_policy_version(args)
 
@@ -626,7 +644,7 @@ def generate_rollout(
         async def runner(args_, groups_, policy_version):
             return await run_native_groups(args_, groups_, policy_version, rollout_id)
         service = os.environ.get('HARBORRL_ROLLOUT_SERVICE_URL')
-        hub = hub_dispatch_config() if not service and hub_rollout_enabled() else None
+        hub = hub_dispatch_config(args) if not service and hub_rollout_enabled() else None
         sandbox_enabled = (hub.sandbox is not None if hub else
                            os.environ.get('HARBORRL_NATIVE_SANDBOX', 'null') != 'null')
         if sandbox_enabled:
@@ -646,7 +664,7 @@ def generate_rollout(
                     version = await hub_policy_version(args_)
                 else:
                     config = runtime_config_from_args(args_)
-                    runtime_ = await runtime(config, tokenizer_loader=slime_tokenizer_loader(args_))
+                    runtime_ = await _embedded_runtime(config, args_)
                     version = current_policy_version(runtime_)
                 policy = GenerationPolicy(**json.loads(
                     os.environ.get('HARBORRL_NATIVE_GENERATION_POLICY', '{}')))

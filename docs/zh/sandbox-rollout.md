@@ -34,6 +34,51 @@
 
 这可以缩短就绪到完成安装的时间。就绪探测、认证、重试间隔和超时保持原样。每个进程持有自己的尝试，沙箱和摘要均不跨尝试复用，也不提前请求模型。释放容量仍需独立删除证据。
 
+## 同步轮次的 Rollout 性能
+
+### Hub 工作进程
+
+Hub、工作进程和 Runner 需一起更新。在现有 `python -m harborrl.deployment.hub_client` 的 rollout 命令中保留原有 profile 和部署参数，按需追加以下参数。
+
+```sh
+--rollout-slots 4 --max-inflight-inference 2 --prepare-ahead 1 --adaptive-rollout
+```
+
+两项功能默认关闭。启用任一项会同时打开取消监视，需要至少两个任务槽和支持 `/pull/rollout_task/sync` 的 Hub。Hub 在分配前匹配运行、轮次、批次和锁定策略。每个进程只持有一份租约，报告结束后才可再次领取。不会增加槽数或复用环境。共享沙箱仍需在各槽使用同一个工作进程私有的 `HARBORRL_SANDBOX_ADMISSION_DIR` 和一致的 `HARBORRL_NATIVE_SANDBOX`。
+
+- `--prepare-ahead N` 在任务槽内最多提前准备 N 个尝试，取值为 `0 <= N < 槽数`。关闭自适应时，活跃 Agent 上限为 `min(槽数 - N, max_inflight)`。独立 Trial 在 Harbor 的 `agent-start` 钩子等待放行。`agent-end` 释放 Agent 名额，原生验证与回收仍持有任务槽和沙箱租约。等待计入原有尝试超时。
+- `--adaptive-rollout` 从一个活跃 Agent 开始。每秒评估一次，当前名额用满且推理有余量时可增加一个。请求饱和、等待许可、请求报错或有请求连续 30 秒无进展时，目标减半。已运行的 Agent 正常结束。上限为 `min(槽数, max_inflight)`，推理仍受进程共享信号量限制。空队列沿用长轮询和退避。
+
+### 沙箱安装
+
+原有 `offline_binary` 默认上传流程保留。在该安装配置内添加 `batch_install: true`，可合并一次上传前后的远端检查。使用可信预置镜像时，在沙箱配置中采用以下片段，替换锁定版本及小写 SHA-256。
+
+```yaml
+batch_log_types: true
+installation:
+  mode: image_binary
+  binary: /opt/agents/claude
+  version: "1.2.3"
+  sha256: "<64 位小写十六进制摘要>"
+```
+
+预置文件须位于 `/opt` 下的只读挂载，限单链接常规文件，最大 512 MiB。两条优化路径需要 Linux x86-64 glibc、Python 3 和无符号链接的可写 HOME 路径。安装时校验副本摘要、设置 0755 权限、原子替换 HOME 下的可执行文件并检查版本。预置校验在每次沙箱安装时执行，主机探测会标注延后检查。此模式须关闭 `overlap_binary_checksum`。出错即中止安装。
+
+`batch_log_types` 独立启用，适用于托管 OpenSandbox 适配器中已停止写入、未挂载的 Linux 日志目录。它预读一次 SDK 列表，将 `/logs/agent` 和 `/logs/verifier` 各自顶层 2 至 64 个类型未知的简单文件名合并探测。传输、过滤、权限和奖励解析仍由 Harbor 执行。嵌套路径和指定用户的检查走原生逻辑。小目录可能因额外列目录开销而变慢。重写 `download_dir` 的适配器需要调用托管父类，无需修改 SDK。
+
+### 观测
+
+```sh
+python -m pytest -q -s tests/harborrl/test_rollout_supply.py::test_same_load_cli_pipeline
+harborrl profile inspect RUN_DIR
+```
+
+CPU 对照固定六个合成尝试、四个槽和一个推理许可，只调整提前准备数，输出总耗时和各阶段两两重叠秒数。它使用内存传输与模拟阶段耗时。实际对照应固定题目、策略、奖励、槽数和沙箱配额，多轮比较。
+
+每轮 JSON 的 `inference_activity` 包含请求墙钟并集 `union_sec`、覆盖率 `coverage`（0 至 1）、空闲秒数 `idle_sec`、峰值 `peak_concurrency` 和各并发度累计秒数。`active_attempts` 统计含准入和清理的 `rollout.attempt`。时间窗优先取 `rollout.generation` 并集，缺失时依次使用 `rollout.total`、`iteration.rollout`。跨机估算要求区间两端均有邻近的同步时钟参考。先看 `status` 和 `reasons`，部分数据只代表已观测区间，证据不足时空闲秒数为空。覆盖率描述客户端请求时间，无法据此推断 GPU 利用率。
+
+`inference_activity.local_attempt_window` 使用同一台 Runner 的单调时钟，从首个尝试开始到最后一个尝试结束，包含中间空档。该局部窗口单独输出同名请求指标及 `active_attempts`。请看它自己的 `status` 和 `reasons`。标为 `observed` 需要主机和运行身份唯一明确、批次和策略一致、事件成对、请求标识唯一且完整落在所属尝试内。证据不足时局部空闲时间和覆盖率为空。该窗口不含首尾尝试以外的耗时，跨机无法对时时也不会回填全局覆盖率或空闲时间。
+
 ## 原生 Hub 执行器的 Qwen 工具 JSON 策略
 
 启动前，在每个真实 **rollout puller** 进程的环境中设置 `HARBORRL_HUB_INVALID_TOOL_JSON=verbatim_text`，同一轮训练保持一致。默认值为 `strict`，其他值会触发配置错误。仅在 actor 上设置无效，任务请求或模型输出也不能开启此策略。开关只作用于执行器创建的 Qwen SGLang 后端。

@@ -43,6 +43,7 @@ PY
 
 ## News
 
+- **2026-12-31** 确定 V2 稳定基线：多机 GPU 拓扑校验、严格更新证据、受控同步 rollout 供给、详细 rollout 活动 profiling。
 - **2026-12-10** 增加详细profiling定位等待时间。原生 claude rollout 不记录金额，避免查询超时。
 - **2026-12-07** 新增[持续 profiling 能力](docs/profiling-completeness.md)：训练与 rollout 全链路结构化事件、实时 per-rollout 汇总、资源采样，以及可选的 PyTorch/SGLang trace 与内存快照，可通过训练配置直接开启。
 - **2026-11-24** 打通 [Hub 训练闭环](docs/deployment.md#hub-training-with-remote-workers)，支持远程 Docker 与 OpenSandbox worker、轨迹完整性校验，并通过真实 GPU 训练链路验证。

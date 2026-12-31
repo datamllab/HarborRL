@@ -15,6 +15,7 @@ import httpx
 from harbor.environments.opensandbox import OpenSandboxEnvironment
 
 from harborrl.profiling import Span
+from harborrl.rollout.harbor_job.environments.log_types import BatchLogTypes
 from harborrl.rollout.harbor_job.sandbox_config import read_credential
 from harborrl.trajectories.native import digest, publish
 
@@ -96,7 +97,7 @@ def _lifecycle_metrics(intervals, state, overlap):
     return attributes
 
 
-class ManagedOpenSandboxEnvironment(OpenSandboxEnvironment):
+class ManagedOpenSandboxEnvironment(BatchLogTypes, OpenSandboxEnvironment):
     def _validate_definition(self):
         # The deployment binding selects the built image without rewriting task files.
         self.task_env_config = self.task_env_config.model_copy(update={'docker_image': self.binding['image']})

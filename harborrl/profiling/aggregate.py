@@ -8,6 +8,7 @@ import threading
 from collections import defaultdict
 from pathlib import Path
 
+from .activity import RolloutActivity
 from .continuous import ContinuousSummary
 from .events import READABLE_SCHEMAS
 from .metrics import Distribution
@@ -38,6 +39,7 @@ def union_seconds(intervals):
 class RolloutSummary:
     def __init__(self, rollout_id):
         self.rollout_id = rollout_id
+        self.activity = RolloutActivity()
         self.stages = defaultdict(Distribution)
         self.metrics = defaultdict(Distribution)
         self.ranks = defaultdict(Distribution)
@@ -53,9 +55,11 @@ class RolloutSummary:
         self.throughput_flags = 0
 
     def add(self, event):
+        if not self.activity.add(event):
+            return
         state, stage = event["state"], event["stage"]
         span_id = event.get("span_id")
-        if state == "begin":
+        if state == "begin" and 'finish' not in self.activity.spans.get(stage, {}).get(span_id, {}):
             self.open_spans[span_id] = stage
         if state in ("end", "error"):
             self.open_spans.pop(span_id, None)
@@ -92,7 +96,7 @@ class RolloutSummary:
         if stage == "rollout.attempt" and state in ("end", "error"):
             self.receipts.add(event["context"].get("attempt_id"))
 
-    def summary(self):
+    def summary(self, references=None, loss=()):
         wall = self.iteration["duration_sec"] if self.iteration else None
         accounted = None
         if self.iteration:
@@ -107,6 +111,7 @@ class RolloutSummary:
         accepted = self.metrics.get('rollout.metrics/native_response_tokens') or self.metrics.get('rollout.metrics/math_response_tokens')
         return {"schema_version": "harborrl-profile-rollout-v2", "rollout_id": self.rollout_id,
                 "status": ("failed" if self.iteration["state"] == "error" else "completed") if self.iteration else "running",
+                "inference_activity": self.activity.summary(references or {}, loss, self.metrics),
                 "wall_sec": wall, "accounted_wall_sec": accounted,
                 "unattributed_sec": max(0, wall - accounted) if wall is not None else None,
                 "failed_spans": self.failed, "attempt_count": len(self.receipts),
@@ -134,12 +139,15 @@ class Aggregator:
         self.invalid = 0
         self.events = 0
         self.dropped = {}
+        self.loss = set()
+        self.unscoped_requests = False
         self.general = defaultdict(Distribution)
         self.resources = defaultdict(Distribution)
         self.dirty = set()
         self.lock = threading.RLock()
 
     def scan(self):
+        partial = False
         for path in sorted((self.profile_dir / "events").glob("*.jsonl")):
             offset = self.offsets.get(path, 0)
             if path.stat().st_size < offset:
@@ -150,6 +158,7 @@ class Aggregator:
                 while True:
                     line = stream.readline()
                     if not line or not line.endswith(b"\n"):
+                        partial |= bool(line)
                         break
                     self.offsets[path] = stream.tell()
                     try:
@@ -162,9 +171,17 @@ class Aggregator:
                         if duration is not None and (type(duration) not in (float, int)
                                                     or not math.isfinite(duration) or duration < 0):
                             raise ValueError("invalid duration")
+                        dropped = event.get('writer_dropped_events', 0)
+                        if (type(dropped) is not int or dropped < 0 or not isinstance(event['stage'], str)
+                                or not isinstance(event.get('attributes', {}), dict)
+                                or not isinstance(event['process'].get('worker', ''), str)):
+                            raise ValueError('invalid event metadata')
                         self.continuous.add(event)
+                        if event['stage'] == 'clock.reference':
+                            self.dirty.update(self.rollouts)
                         self.events += 1
-                        self.dropped[event["process"]["session"]] = event.get("writer_dropped_events", 0)
+                        session = event['process']['session']
+                        self.dropped[session] = max(self.dropped.get(session, 0), dropped)
                         rollout_id = event["context"].get("rollout_id")
                         if rollout_id is not None:
                             if type(rollout_id) is not int or rollout_id < 0:
@@ -173,21 +190,30 @@ class Aggregator:
                                 self.rollouts[rollout_id] = RolloutSummary(rollout_id)
                             self.rollouts[rollout_id].add(event)
                             self.dirty.add(rollout_id)
-                        elif duration is not None:
-                            self.general[event["stage"]].add(duration)
+                        else:
+                            if event['stage'] == 'inference.request':
+                                self.unscoped_requests = True
+                            if duration is not None:
+                                self.general[event["stage"]].add(duration)
                         if event['stage'].startswith('resource.'):
                             for name, value in event.get('attributes', {}).items():
                                 if type(value) in (int, float):
                                     self.resources[event['stage'] + '/' + name].add(value)
-                    except (ValueError, TypeError, KeyError):
+                    except (ValueError, TypeError, KeyError, OverflowError):
                         self.invalid += 1
+        loss = {name for name, found in (('partial_record', partial), ('invalid_events', self.invalid),
+                ('dropped_events', any(self.dropped.values())), ('unscoped_requests', self.unscoped_requests)) if found}
+        if loss != self.loss:
+            self.loss = loss
+            self.dirty.update(self.rollouts)
         return self.summary()
 
     def summary(self):
-        return {"schema_version": "harborrl-profile-summary-v2", "continuous": self.continuous.summary(self.full_timeline),
+        references = self.continuous.references()
+        return {"schema_version": "harborrl-profile-summary-v2", "continuous": self.continuous.summary(self.full_timeline, references),
                 "event_count": self.events,
                 "invalid_events": self.invalid, "dropped_events": sum(self.dropped.values()),
-                "rollouts": [self.rollouts[key].summary() for key in sorted(self.rollouts)],
+                "rollouts": [self.rollouts[key].summary(references, self.loss) for key in sorted(self.rollouts)],
                 "startup": {key: value.summary() for key, value in self.general.items()},
                 "resources": {key: value.summary() for key, value in self.resources.items()}}
 

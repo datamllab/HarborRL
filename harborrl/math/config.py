@@ -6,14 +6,14 @@ from pathlib import Path
 
 import yaml
 
-from harborrl.backends.slime_v032.config import CONFIG_ENV
+from harborrl.backends.slime_v032.config import slime_plan
 from harborrl.backends.slime_v032.versions import BACKEND_CONTRACT
-from harborrl.config import ROOT
-from harborrl.config.native import FIELDS, OPTIONAL
+from harborrl.config.gpu import validate_gpu_layout
+from harborrl.config.native import FIELDS, OPTIONAL, UPDATE_OPTIONS, validate_fields, validate_update_options
 from harborrl.consistency.config import validate as validate_consistency
 from harborrl.math.data import load_tasks
 from harborrl.trajectories.native import finite
-from harborrl.profiling.config import launch_environment, override as override_profiling, validate as validate_profiling
+from harborrl.profiling.config import override as override_profiling, validate as validate_profiling
 
 MATH_FIELDS = {key: FIELDS[key] for key in (
     'execution', 'model', 'training', 'sampling', 'deployment', 'output')}
@@ -39,8 +39,7 @@ def load_config(config, path, overrides=None, task_ids=None, *, check_files=True
     config['training'].setdefault('max_tokens_per_gpu', 16384)
     config['training'].setdefault('max_ckpt_keep', 2)
     config.setdefault('algorithm', {'name': 'grpo'})
-    fields = {**MATH_FIELDS, 'training': MATH_FIELDS['training'] | {'resume', 'export_hf', 'seed'},
-              'algorithm': {'name'}}
+    fields = {**MATH_FIELDS, 'algorithm': {'name'}}
     if 'teacher' in config:
         fields['teacher'] = {'endpoint', 'checkpoint', 'weight_version'}
     if 'dapo' in config:
@@ -51,9 +50,7 @@ def load_config(config, path, overrides=None, task_ids=None, *, check_files=True
         fields['process_reward'] = PRM_FIELDS
     if set(config) != set(fields) | {'schema_version'}:
         raise ValueError('text_math requires exactly the documented schema 2 sections')
-    for section, keys in fields.items():
-        if not isinstance(config[section], dict) or set(config[section]) != keys:
-            raise ValueError(f'{section} requires exactly {sorted(keys)}')
+    validate_fields(config, fields, {'deployment': OPTIONAL['deployment'], 'training': UPDATE_OPTIONS})
     for override in overrides or ():
         key, sep, value = override.partition('=')
         if sep and key.startswith('profiling.'):
@@ -63,6 +60,9 @@ def load_config(config, path, overrides=None, task_ids=None, *, check_files=True
         if not sep or field not in fields.get(section, ()):
             raise ValueError(f'unknown text_math override: {key}')
         config[section][field] = yaml.safe_load(value)
+    validate_update_options(config['training'])
+    if config['training'].get('strict_update_check'):
+        raise ValueError('strict_update_check currently requires synchronous native Harbor GRPO')
     extra = config['sampling']['dynamic_sampling_max_extra_groups']
     if type(extra) is not int or extra < 0:
         raise ValueError('sampling.dynamic_sampling_max_extra_groups must be a nonnegative integer')
@@ -107,7 +107,6 @@ def load_config(config, path, overrides=None, task_ids=None, *, check_files=True
             raise ValueError(f'{section}.{field} must be a path')
         config[section][field] = str((Path(path).parent / Path(value).expanduser()).resolve())
     for section, keys in [('sampling', FIELDS['sampling'] - OPTIONAL['sampling']),
-                          ('deployment', FIELDS['deployment'] - {'layout'}),
                           ('training', {'num_rollout', 'save_interval', 'max_tokens_per_gpu', 'max_ckpt_keep'})]:
         for key in keys:
             if type(config[section][key]) is not int or config[section][key] <= 0:
@@ -123,17 +122,7 @@ def load_config(config, path, overrides=None, task_ids=None, *, check_files=True
         raise ValueError('text_math requires complete groups and max_tokens below max_context')
     if sampling['max_attempts'] != 1:
         raise ValueError('text_math requires max_attempts: 1; DAPO refills use max_refill_batches')
-    if deployment['layout'] not in ('split', 'colocate'):
-        raise ValueError('layout must be split or colocate')
-    if deployment['layout'] == 'split' and deployment['actor_gpus'] + deployment['rollout_gpus'] > deployment['num_gpus']:
-        raise ValueError(f"GPU budget exceeded: deployment.actor_gpus ({deployment['actor_gpus']}) + "
-                         f"deployment.rollout_gpus ({deployment['rollout_gpus']}) > "
-                         f"deployment.num_gpus ({deployment['num_gpus']})")
-    if deployment['layout'] == 'colocate' and not deployment['actor_gpus'] == deployment['rollout_gpus'] == deployment['num_gpus']:
-        raise ValueError('colocate GPU counts must match')
-    if (deployment['actor_gpus'] % deployment['actor_tensor_parallel_size']
-            or deployment['rollout_gpus'] % deployment['rollout_gpus_per_engine']):
-        raise ValueError('GPU counts must be divisible by tensor parallel sizes')
+    validate_gpu_layout(deployment)
     if not isinstance(config['model']['args_file'], str) or not re.fullmatch(r'[A-Za-z0-9._-]+', config['model']['args_file']):
         raise ValueError('model.args_file must name a Slime model preset')
     if config['consistency']['mode'] != 'off':
@@ -152,36 +141,17 @@ def validate_files(config):
 
 def launch_plan(config):
     environment = {
-        name: config[section][field]
-        for name, (section, field) in CONFIG_ENV.items()
-        if section in config and field in config[section]
-    }
-    environment.update({
-        **launch_environment(config),
-        'TRAIN_PYTHON': sys.executable,
-        'HARBORRL_EXECUTION_BACKEND': 'text_math',
         'HARBORRL_MATH_ALGORITHM': config['algorithm']['name'],
-        'HARBORRL_NATIVE_SLIME_CONTRACT': 'slime-v032',
-        'HARBORRL_CONSISTENCY': json.dumps(config['consistency'], sort_keys=True),
-        'HARBORRL_CONSISTENCY_MODE': 'off',
-        'SLIME_RAY_PLACEMENT_GPU_PROBE': '1',
-        'HARBORRL_SKIP_GLOBAL_CLEANUP': '1',
         'PYTORCH_CUDA_ALLOC_CONF': 'max_split_size_mb:2048',
-    })
-    if config['training']['resume']:
-        environment['RESUME_LOAD'] = config['training']['resume']
+    }
     if config['training']['seed'] is not None:
         environment['HARBORRL_MATH_SEED'] = config['training']['seed']
     if config['algorithm']['name'] == 'dapo':
         environment['HARBORRL_DAPO'] = json.dumps(config['dapo'], sort_keys=True)
     return {
-        'config': config,
+        **slime_plan(config, sys.executable, environment),
         'math': {'algorithm': {'id': config['algorithm']['name']}, 'harness': {'id': 'text_math'}},
-        'environment': {key: str(value) for key, value in environment.items()},
-        'training_command': ['bash', str(ROOT / 'harborrl/platform/slime_train.sh')],
-        'command': [sys.executable, '-m', 'harborrl.platform.native_train'],
         'required_services': ['GPU Ray / SGLang'],
-        'layout': {'mode': config['deployment']['layout'], 'offload': config['deployment']['layout'] == 'colocate'},
     }
 
 

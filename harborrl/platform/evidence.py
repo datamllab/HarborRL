@@ -164,7 +164,7 @@ def effective_config(plan, environment, child_env, source, checks):
         "field_usage": ({f'{section}.{key}': ['text_math configuration']
                          for section, values in config.items() if isinstance(values, dict)
                          for key in values}
-                        if config['execution']['backend'] == 'text_math' else field_usage()),
+                        if config['execution']['backend'] == 'text_math' else field_usage(config)),
         "precedence": "YAML < --set in order < explicit MATH selectors; declared deployment environment only",
     }
 

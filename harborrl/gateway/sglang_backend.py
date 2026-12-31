@@ -37,6 +37,7 @@ class SGLangBackend:
         if sampling_seed is not None and (type(sampling_seed) is not int or not 0 <= sampling_seed < 2**31):
             raise ValueError('sampling_seed must be null or an integer in 0..2147483647')
         self.endpoint = endpoint.rstrip("/")
+        self.engine_hosts = None
         self.tokenizer = tokenizer
         self.model_adapter = model_adapter
         self.tokenizer_digest, self.template_digest = tokenizer_digest, template_digest
@@ -74,6 +75,9 @@ class SGLangBackend:
         workers = payload.get("workers") if isinstance(payload, dict) else None
         if not isinstance(workers, list) or not workers:
             raise ValueError("serving router returned no workers")
+        if self.engine_hosts is not None:
+            from harborrl.platform.policy_pool import validate_worker_routes
+            validate_worker_routes(workers, self.engine_hosts)
         states = []
         for worker in workers:
             endpoint = worker.get("url") if isinstance(worker, dict) else None

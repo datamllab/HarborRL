@@ -3,12 +3,14 @@ import asyncio
 import hashlib
 import json
 import os
+import secrets
 import shlex
 import threading
 from pathlib import Path
 
 from harbor.agents.installed.claude_code import ClaudeCode
 
+from harborrl.harnesses import agent_install
 from harborrl.trajectories.native import publish
 
 
@@ -81,8 +83,39 @@ class OfflineClaudeCode(TokenOnlyClaudeCode):
         self.installation = installation
         super().__init__(*args, **kwargs)
 
+    async def _batch_install(self, environment, binary=None):
+        lock = self.installation
+        script = Path(agent_install.__file__).read_text(encoding='utf-8')
+        name = lock['binary'] if binary is None else '.upload-' + secrets.token_hex(16)
+
+        async def invoke(mode):
+            command = shlex.join(['python3', '-I', '-S', '-c', script, mode, name, lock['sha256'], lock['version']])
+            result = await environment.exec(command)
+            if type(result.return_code) is not int or result.return_code != 0:
+                raise ValueError(f'offline Claude {mode} failed')
+            receipt = json.loads(result.stdout or '')
+            system = receipt.get('platform') if isinstance(receipt, dict) else None
+            if (not isinstance(system, dict) or system.get('system') != 'Linux'
+                    or system.get('machine') != 'x86_64' or not str(system.get('libc')).startswith('glibc ')):
+                raise ValueError('invalid offline installation platform')
+            return receipt, agent_install.checked_path(system.get('home')) / '.local/bin'
+
+        if binary is not None:
+            _, folder = await invoke('prepare')
+            await environment.upload_file(binary, str(folder / name / 'upload'))
+        else:
+            agent_install.checked_path(name, image=True)
+        receipt, installed = await invoke(lock['mode'])
+        if (binary is not None and installed != folder) or receipt != {
+                'mode': lock['mode'], 'version': lock['version'], 'sha256': lock['sha256'],
+                'target': str(installed / 'claude'), 'platform': receipt['platform']}:
+            raise ValueError('offline Claude installation receipt mismatch')
+        publish(self.logs_dir / 'offline-installation.json', receipt)
+
     async def install(self, environment):
         lock = self.installation
+        if lock['mode'] == 'image_binary':
+            return await self._batch_install(environment)
         binary = Path(lock['binary'])
         pending = getattr(environment, '_pending_checksum', None)
         if pending is None:
@@ -91,6 +124,8 @@ class OfflineClaudeCode(TokenOnlyClaudeCode):
             checksum = await pending.consume(lock, environment)
         if checksum != lock['sha256']:
             raise ValueError('offline Claude binary checksum mismatch')
+        if lock.get('batch_install') is True:
+            return await self._batch_install(environment, binary)
         # Harbor invokes Claude with this HOME-local prefix on every command.
         probe = ('import json, os, platform; print(json.dumps(dict('
                  'system=platform.system(), machine=platform.machine(), '
@@ -104,8 +139,7 @@ class OfflineClaudeCode(TokenOnlyClaudeCode):
                 or not str(system.get('libc', '')).startswith('glibc ')):
             raise ValueError('offline binary requires Linux x86_64 glibc and a writable HOME')
         home = system.get('home', '')
-        if not home.startswith('/') or home == '/':
-            raise ValueError('invalid agent HOME')
+        agent_install.checked_path(home)
         target = home + '/.local/bin/claude'
         staging = target + '.harborrl-upload'
         result = await environment.exec('mkdir -p ' + shlex.quote(home + '/.local/bin'))

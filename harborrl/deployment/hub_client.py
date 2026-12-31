@@ -71,6 +71,8 @@ class PullerConfig:
     pull_wait_s: float | None = None
     watch_cancel: bool = False
     deployment_file: str | None = None
+    prepare_ahead: int = 0
+    adaptive_rollout: bool = False
 
     def __post_init__(self):
         if self.pull_wait_s is not None:
@@ -266,6 +268,7 @@ class GpuPuller(BasePuller):
         """Launch only the native dispatcher from this puller's trusted deployment."""
         from harborrl.deployment.hub_dispatch import HubAssignment, checked_plan
         from harborrl.deployment.hub_protocol import GPU_TASK_ID
+        from harborrl.platform.ray_cluster import validate_job_auth
         from harborrl.trajectories.native import encode, publish
 
         task_id = task.get('task_id')
@@ -287,6 +290,7 @@ class GpuPuller(BasePuller):
             if os.environ.get('RUN_ID', assignment.run_id) != assignment.run_id:
                 raise ValueError('RUN_ID conflicts with this Hub assignment')
 
+            validate_job_auth()
             working_dir = Path(self.config.working_dir or '/tmp').resolve() / f'task-{task_id}'
             working_dir.mkdir(mode=0o700, parents=True)
             plan_file = working_dir / 'plan.json'
@@ -335,6 +339,8 @@ class RolloutPuller(BasePuller):
 
     def __init__(self, config: PullerConfig, *, prewarm_transformers=False, inference_permits=None):
         self.inference_permits = inference_permits
+        self.agent_gate = None
+        self.sync_pool = None
         super().__init__(config)
         if config.node_type != 'rollout':
             raise ValueError("RolloutPuller requires node_type='rollout'")
@@ -351,6 +357,11 @@ class RolloutPuller(BasePuller):
     def _pull_task(self):
         """GET /pull/rollout_task with the X-Worker-ID header."""
         url = urljoin(self.config.hub_url, '/pull/rollout_task')
+        headers = {'X-Worker-ID': self.config.node_id}
+        if self.sync_pool:
+            # A distinct route makes a legacy Hub fail before claiming a lease.
+            url += '/sync'
+            headers['X-Rollout-Pool'] = self.sync_pool
         self.last_pull_waited = False
         timeout = TASK_PULL_TIMEOUT
         wait_s = self.config.pull_wait_s
@@ -374,9 +385,9 @@ class RolloutPuller(BasePuller):
         try:
             response = _http_request(
                 url, token=self.config.token, timeout=timeout,
-                method='GET', headers={'X-Worker-ID': self.config.node_id})
+                method='GET', headers=headers)
         except HubClientError as exc:
-            if exc.status in (404, 503):
+            if exc.status == 503 or (exc.status == 404 and not self.sync_pool):
                 return None
             raise
         if response and response.get('task_id'):
@@ -545,6 +556,7 @@ class RolloutPuller(BasePuller):
             source_dir=self.config.source_dir or os.getcwd(),
             gateway_host=self.config.gateway_host,
             inference_permits=self.inference_permits,
+            **({'agent_gate': self.agent_gate} if self.agent_gate is not None else {}),
             log=lambda m: print(m, flush=True))
         if cancel_event is not None:
             return executor.execute(group_request, cancel_event=cancel_event)
@@ -619,7 +631,15 @@ def main():
                         help='Independent rollout processes per worker (default: 1)')
     parser.add_argument('--max-inflight-inference', type=int,
                         help='Generation calls across all slots (default: slot count for multi-slot)')
+    parser.add_argument('--prepare-ahead', type=int, default=0,
+                        help='Extra same-round preparations inside --rollout-slots (default: 0)')
+    parser.add_argument('--adaptive-rollout', action='store_true',
+                        help='Adjust active agents to observed inference demand within this launch')
     args = parser.parse_args()
+    if args.prepare_ahead or args.adaptive_rollout:
+        if (args.node_type != 'rollout' or not args.profile or (args.rollout_slots or 1) < 2
+                or not 0 <= args.prepare_ahead < args.rollout_slots):
+            parser.error('synchronous supply requires a multi-slot rollout profile and 0 <= prepare-ahead < slots')
     if args.node_type == 'gpu' and not args.deployment:
         parser.error('--node-type gpu requires --deployment FILE')
     if args.pull_wait_s and args.node_type != 'rollout':
@@ -658,8 +678,10 @@ def main():
         task_path=args.task_path,
         gateway_host=args.gateway_host,
         pull_wait_s=args.pull_wait_s,
-        watch_cancel=args.watch_cancel,
+        watch_cancel=args.watch_cancel or bool(args.prepare_ahead) or args.adaptive_rollout,
         deployment_file=args.deployment,
+        prepare_ahead=args.prepare_ahead,
+        adaptive_rollout=args.adaptive_rollout,
     )
 
     if args.node_type == 'gpu':

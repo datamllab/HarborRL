@@ -173,7 +173,7 @@ async def settle_reconciliation(*args, propagate_cancel=True):
 @profiled("rollout.attempt")
 async def run_attempt(identity, *, task_path, profile, gateway_url, runner_python,
                       root, registry, reward_profile, timeout=1800, cleanup_timeout=120,
-                      max_output_tokens=8192, runner_host=None, sandbox=None, admission=None):
+                      max_output_tokens=8192, runner_host=None, sandbox=None, admission=None, agent_gate=None):
     """One real trial. CPU-only tests use a separate fake worker, never this path."""
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -187,12 +187,12 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
                                   runner_python=runner_python, root=root, registry=registry,
                                   reward_profile=reward_profile, timeout=timeout, cleanup_timeout=cleanup_timeout,
                                   max_output_tokens=max_output_tokens, runner_host=runner_host, sandbox=sandbox,
-                                  reservation=reservation)
+                                  reservation=reservation, agent_gate=agent_gate)
 
 
 async def _run_attempt(identity, *, task_path, profile, gateway_url, runner_python, root, registry,
                        reward_profile, timeout, cleanup_timeout, max_output_tokens, runner_host,
-                       sandbox, reservation):
+                       sandbox, reservation, agent_gate=None):
     credential = secrets.token_urlsafe(32)
     project = str(Path(__file__).resolve().parents[3])
     env = CLAUDE_CODE_HARNESS.adapter.runner_environment(os.environ)
@@ -223,9 +223,13 @@ async def _run_attempt(identity, *, task_path, profile, gateway_url, runner_pyth
         req = {"identity": identity.to_dict(), "task_path": str(Path(task_path).resolve()), "profile": profile,
                "gateway_url": gateway_url, "credential": credential, "output": str(root / "runner"),
                "max_output_tokens": max_output_tokens}
+        if agent_gate is not None:
+            req['agent_gate'] = True
         profile_context = current()
         if profile_context['root'] and profile_context['settings']['mode'] != 'off':
             req['profiling'] = {'root': str(profile_context['root']), 'settings': profile_context['settings']}
+            if 'rollout_id' in profile_context:
+                req['profiling']['rollout_id'] = profile_context['rollout_id']
         if sandbox is not None:
             req.update(sandbox=sandbox, runtime_digest=digest(sandbox))
             timeout = (max(sandbox['create_timeout_s'], profile.get('environment_timeout_sec', 0))
@@ -246,6 +250,8 @@ async def _run_attempt(identity, *, task_path, profile, gateway_url, runner_pyth
                 if event["type"] == "prepared":
                     if registered:
                         raise ValueError("duplicate prepared event")
+                    if agent_gate is not None and event.get('agent_gate') is not True:
+                        raise ValueError('Runner does not support gated agent start')
                     trial_id = event["trial_id"]
                     registry.register(identity, trial_id, credential=credential)
                     registered = True
@@ -258,6 +264,14 @@ async def _run_attempt(identity, *, task_path, profile, gateway_url, runner_pyth
                 elif event["type"] == "event":
                     if not registered or event.get("trial_id") != trial_id:
                         raise ValueError("event trial identity mismatch")
+                    if agent_gate is not None:
+                        if event['event'] == 'agent-start':
+                            with Span('rollout.wait_agent'):
+                                await agent_gate.acquire()
+                            process.stdin.write(b'{"command":"agent"}\n')
+                            await process.stdin.drain()
+                        elif event['event'] == 'agent-end':
+                            agent_gate.release()
                 elif event["type"] in ("terminal", "cancelled"):
                     if not registered or event["trial_id"] != trial_id:
                         raise ValueError("terminal trial identity mismatch")

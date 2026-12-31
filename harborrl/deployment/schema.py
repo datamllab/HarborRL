@@ -11,12 +11,13 @@ from __future__ import annotations
 import re
 import shlex
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 import yaml
 
 from harborrl.config import ROOT
+from harborrl.config.gpu import local_gpus
 
 DEPLOYMENT_SCHEMA_VERSION = 1
 DEPLOYMENT_SECTIONS = {"manager", "gpu_target", "storage", "rollout", "connectivity"}
@@ -83,7 +84,8 @@ def _bool(value, label):
 
 def _absolute_path(value, label):
     value = _nonempty_str(value, label)
-    if not Path(value).is_absolute():
+    # A Windows controller can inspect a Linux deployment offline.
+    if not (Path(value).is_absolute() or PurePosixPath(value).is_absolute()):
         raise DeploymentError(f"{label} must be an absolute path in target-machine semantics")
     return value
 
@@ -622,6 +624,45 @@ def embedded_local(*, run_root=None, workers=(), expected_gpus=1):
                          "gpu_to_controller": True, "worker_to_gateway": True,
                          "manager_to_gpu_inference": True},
     })
+
+
+def embedded_for_training(training):
+    return embedded_local(run_root=training["output"]["root"],
+                          workers=training.get("harbor", {}).get("workers", ()),
+                          expected_gpus=local_gpus(training["deployment"]))
+
+
+def training_conflicts(training, deployment):
+    """Static launch constraints shared by plans, offline validation and preflight."""
+    topology = training["deployment"]
+    required = local_gpus(topology)
+    gpu = deployment["gpu_target"]
+    multi_node = topology.get("num_nodes", 1) > 1
+    if multi_node:
+        # The target describes the Ray head, not the whole job.
+        if gpu["expected_gpus"] != required:
+            yield ("gpu_target.expected_gpus", f"gpu_target.expected_gpus ({gpu['expected_gpus']}) "
+                   f"must match deployment.gpus_per_node ({required}) on the Ray head")
+    elif gpu["expected_gpus"] < required:
+        yield ("gpu_target.expected_gpus",
+               f"GPU budget insufficient: gpu_target.expected_gpus ({gpu['expected_gpus']}) "
+               f"is below training deployment.num_gpus ({required})")
+    mode, rollout = deployment["manager"]["mode"], deployment["rollout"]
+    if training["execution"]["backend"] == "text_math":
+        if mode != "embedded":
+            yield "manager.mode", "text_math requires manager.mode=embedded (no Harbor gateway)"
+        if gpu["transport"] != "local":
+            yield "gpu_target.transport", "text_math requires gpu_target.transport=local"
+        if rollout["provider"] != "embedded" or rollout["workers"]:
+            yield "rollout", "text_math requires rollout.provider=embedded with no Harbor workers"
+    elif multi_node:
+        local = mode == "embedded" and gpu["transport"] == "local" and rollout["provider"] == "embedded"
+        hub = (mode == "hub" and training["execution"]["backend"] == "harbor_job"
+               and gpu["transport"] == "http_pull" and rollout["provider"] == "hub_pull"
+               and not rollout["workers"])
+        if not (local or hub):
+            yield ("manager.mode", "multi-node requires embedded/local/embedded or native Hub "
+                   "with http_pull/hub_pull and a single Ray head driver")
 
 
 DEFAULT_FILENAME = "deployment.yaml"

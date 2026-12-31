@@ -1,38 +1,48 @@
 """Strict native schema 2; local paths resolve relative to the config file."""
 import os
+import posixpath
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
 
+from harborrl.config.gpu import GPU_FIELDS, TOPOLOGY_FIELDS, validate_gpu_layout
 from harborrl.consistency.config import DEFAULTS as CONSISTENCY_DEFAULTS
 from harborrl.consistency.config import validate as validate_consistency
 from harborrl.profiling.config import DEFAULTS as PROFILING_DEFAULTS
 from harborrl.profiling.config import override as override_profiling
 from harborrl.profiling.config import validate as validate_profiling
+from harborrl.tasks.locks import validate_task_ids
 
+UPDATE_OPTIONS = {'strict_update_check', 'final_pool_readback'}
 FIELDS = {
     'profiling': set(PROFILING_DEFAULTS),
     'consistency': set(CONSISTENCY_DEFAULTS),
-    'execution': {'backend'}, 'tasks': {'catalog'}, 'harness': {'name', 'profile'},
+    'execution': {'backend'}, 'tasks': {'catalog', 'ids'}, 'harness': {'name', 'profile'},
     'harbor': {'python', 'version', 'workers', 'runner_transport', 'environment'},
     'gateway': {'host', 'port', 'advertised_url', 'tokenizer_digest', 'template_digest', 'audited_raw_logprobs'},
     'model': {'checkpoint', 'reference', 'args_file'},
     'training': {'num_rollout', 'learning_rate', 'save_interval', 'backend_contract', 'seed', 'export_hf',
-                 'resume', 'max_tokens_per_gpu', 'max_ckpt_keep'},
-    'sampling': {'group_size', 'groups_per_batch', 'max_attempts', 'max_tokens', 'max_context'},
-    'deployment': {'layout', 'num_gpus', 'actor_gpus', 'rollout_gpus', 'actor_tensor_parallel_size', 'rollout_gpus_per_engine'},
+                 'resume', 'max_tokens_per_gpu', 'max_ckpt_keep'} | UPDATE_OPTIONS,
+    'sampling': {'group_size', 'groups_per_batch', 'max_attempts', 'max_tokens', 'max_context',
+                 'dynamic_sampling_max_extra_groups'},
+    'deployment': GPU_FIELDS,
     'output': {'root'},
 }
-OPTIONAL = {'profiling': set(PROFILING_DEFAULTS), 'harbor': {'runner_transport', 'environment'},
-            'training': {'seed', 'export_hf', 'resume', 'max_tokens_per_gpu', 'max_ckpt_keep'}}
+OPTIONAL = {'deployment': TOPOLOGY_FIELDS, 'tasks': {'ids'}, 'sampling': {'dynamic_sampling_max_extra_groups'},
+            'profiling': set(PROFILING_DEFAULTS), 'harbor': {'runner_transport', 'environment'},
+            'training': {'seed', 'export_hf', 'resume', 'max_tokens_per_gpu', 'max_ckpt_keep'} | UPDATE_OPTIONS}
 
 
 class SelectedConfig(dict):
     def __init__(self, config, task_ids):
         super().__init__(config)
-        self.task_ids = tuple(task_ids)
+        self['tasks'] = {**config['tasks'], 'ids': list(validate_task_ids(task_ids))}
+
+    @property
+    def task_ids(self):
+        return tuple(self['tasks']['ids'])
 
 
 def load_config(path, overrides=None, task_ids=None):
@@ -49,7 +59,8 @@ def load_config(path, overrides=None, task_ids=None):
     if config.get('execution', {}).get('backend') == 'text_math':
         from harborrl.math.config import load_config as load_math_config
         return load_math_config(config, path, overrides, task_ids)
-    validate(config, path)
+    if overrides:
+        validate(config, path)
     for override in overrides or ():
         key, separator, value = override.partition('=')
         if separator and key.startswith('profiling.'):
@@ -68,11 +79,23 @@ def load_config(path, overrides=None, task_ids=None):
     validate_files(config)
     if task_ids is None:
         return config
-    if (not isinstance(task_ids, (list, tuple)) or not task_ids
-            or any(not isinstance(task_id, str) or not task_id.strip()
-                   for task_id in task_ids)):
-        raise ValueError('task selectors must be nonempty strings')
     return SelectedConfig(config, task_ids)
+
+
+def validate_fields(config, fields, optional):
+    for section, keys in fields.items():
+        values = config[section]
+        required = keys - optional.get(section, set())
+        if not isinstance(values, dict) or not required <= values.keys() <= keys:
+            raise ValueError(f'{section} requires exactly {sorted(keys)}')
+
+
+def validate_update_options(training):
+    for field in UPDATE_OPTIONS:
+        if field in training and type(training[field]) is not bool:
+            raise ValueError(f'training.{field} must be a boolean')
+    if training.get('strict_update_check') and training.get('final_pool_readback') is False:
+        raise ValueError('training.strict_update_check requires final_pool_readback')
 
 
 def validate(config, path):
@@ -90,10 +113,14 @@ def validate(config, path):
     config['training'].setdefault('resume', None)
     config['training'].setdefault('max_tokens_per_gpu', 16384)
     config['training'].setdefault('max_ckpt_keep', 2)
-    for section, fields in FIELDS.items():
-        actual = set(config[section]) if isinstance(config[section], dict) else set()
-        if not isinstance(config[section], dict) or not fields - OPTIONAL.get(section, set()) <= actual <= fields:
-            raise ValueError(f'{section} requires exactly {sorted(fields)}')
+    validate_fields(config, FIELDS, OPTIONAL)
+    validate_update_options(config['training'])
+    if 'ids' in config['tasks']:
+        config['tasks']['ids'] = list(validate_task_ids(config['tasks']['ids']))
+    harbor = config['harbor']
+    transport = harbor.get('runner_transport', 'ssh')
+    if transport not in ('ssh', 'local'):
+        raise ValueError('harbor.runner_transport must be ssh or local')
     for section, key in [('tasks','catalog'), ('harness','profile'), ('harbor','python'),
                          ('model','checkpoint'), ('model','reference'), ('output','root'),
                          ('training','resume')]:
@@ -102,10 +129,16 @@ def validate(config, path):
             continue
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f'{section}.{key} must be a path')
+        # Absolute POSIX interpreter paths belong to the SSH worker, even on a Windows controller.
+        if (section, key) == ('harbor', 'python') and transport == 'ssh' and posixpath.isabs(value):
+            continue
         expanded = Path(value).expanduser()
         absolute = expanded if expanded.is_absolute() else Path(path).parent / expanded
         config[section][key] = str(Path(os.path.abspath(absolute)))
-    for section, keys in [('sampling', FIELDS['sampling']), ('deployment', FIELDS['deployment'] - {'layout'}),
+    extra = config['sampling'].get('dynamic_sampling_max_extra_groups', 0)
+    if type(extra) is not int or extra < 0:
+        raise ValueError('sampling.dynamic_sampling_max_extra_groups must be a nonnegative integer')
+    for section, keys in [('sampling', FIELDS['sampling'] - OPTIONAL['sampling']),
                           ('training', {'num_rollout','save_interval','max_tokens_per_gpu','max_ckpt_keep'}),
                           ('gateway', {'port'})]:
         for key in keys:
@@ -140,24 +173,13 @@ def validate(config, path):
         raise ValueError('sampling.group_size must be at least 2')
     if s['max_tokens'] >= s['max_context']:
         raise ValueError('sampling.max_tokens must be below sampling.max_context')
-    if not isinstance(d['layout'], str) or d['layout'] not in ('split','colocate'):
-        raise ValueError('layout must be split or colocate')
-    if d['layout'] == 'split' and d['actor_gpus'] + d['rollout_gpus'] > d['num_gpus']:
-        raise ValueError('GPU budget exceeded: deployment.actor_gpus + deployment.rollout_gpus > deployment.num_gpus')
-    if d['layout'] == 'colocate' and not d['actor_gpus'] == d['rollout_gpus'] == d['num_gpus']:
-        raise ValueError('colocate GPU counts must match')
-    if d['actor_gpus'] % d['actor_tensor_parallel_size'] or d['rollout_gpus'] % d['rollout_gpus_per_engine']:
-        raise ValueError('deployment GPU counts must be divisible by their tensor parallel sizes')
+    validate_gpu_layout(d)
     preset = config['model']['args_file']
     if not isinstance(preset,str) or not re.fullmatch(r'[A-Za-z0-9._-]+',preset):
         raise ValueError('model.args_file must name a Slime model preset; SLIME_DIR is checked by doctor')
     for key in ('tokenizer_digest', 'template_digest'):
         if not re.fullmatch(r'[0-9a-f]{64}', g[key]):
             raise ValueError(f'gateway.{key} must be a SHA-256 digest')
-    harbor = config['harbor']
-    transport = harbor.get('runner_transport', 'ssh')
-    if transport not in ('ssh', 'local'):
-        raise ValueError('harbor.runner_transport must be ssh or local')
     environment = harbor.get('environment', {'runtime': 'docker'})
     if not isinstance(environment, dict) or environment.get('runtime') not in ('docker', 'sandbox'):
         raise ValueError('harbor.environment.runtime must be docker or sandbox')
@@ -180,18 +202,22 @@ def validate(config, path):
     return config
 
 
-def validate_files(config):
-    """Check harness profile files separately from pure schema validation."""
+def load_profile(config):
+    """Read and validate the same profile used to identify the plan."""
     from harborrl.math_registry import select_math
     from harborrl.trajectories.native import read_json
     harness = select_math(config).harness
     try:
-        harness.adapter.validate_profile(
-            read_json(config['harness']['profile']),
-            config['gateway']['advertised_url'],
-        )
+        profile = read_json(config['harness']['profile'])
+        harness.adapter.validate_profile(profile, config['gateway']['advertised_url'])
     except (TypeError, ValueError, KeyError) as exc:
         raise ValueError(f'harness.profile: {exc}') from exc
+    return profile
+
+
+def validate_files(config):
+    """Check harness profile files separately from pure schema validation."""
+    load_profile(config)
     return config
 
 

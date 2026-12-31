@@ -1,0 +1,28 @@
+# One local OPD update. Supply --tasks, --student-checkpoint and --teacher-checkpoint.
+# Example pairing: trusted DistilGPT2 student and GPT-2 teacher with identical fast tokenizers.
+schema_version: 1
+backend_contract: transformers-math-onpolicy-v1
+method: opd
+tasks:
+  path: null
+student:
+  kind: hf_local
+  checkpoint: null
+teacher:
+  kind: hf_local
+  checkpoint: null
+sampling:
+  max_context: 128
+  max_new_tokens: 8
+training:
+  steps: 1
+  batch_size: 1
+  microbatch_size: 1
+  learning_rate: 0.00001
+  seed: 17
+  save_interval: 1
+deployment:
+  device: cpu  # --device cuda for a single GPU
+  world_size: 1
+output:
+  directory: ../../runs/math-first-update

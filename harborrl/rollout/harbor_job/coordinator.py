@@ -11,6 +11,7 @@ import secrets
 import shlex
 import threading
 import weakref
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -172,10 +173,26 @@ async def settle_reconciliation(*args, propagate_cancel=True):
 @profiled("rollout.attempt")
 async def run_attempt(identity, *, task_path, profile, gateway_url, runner_python,
                       root, registry, reward_profile, timeout=1800, cleanup_timeout=120,
-                      max_output_tokens=8192, runner_host=None, sandbox=None):
+                      max_output_tokens=8192, runner_host=None, sandbox=None, admission=None, agent_gate=None):
     """One real trial. CPU-only tests use a separate fake worker, never this path."""
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
+    lease = nullcontext()
+    if admission is not None:
+        if runner_host is not None or digest(sandbox) != admission.runtime_digest:
+            raise ValueError('shared sandbox requires local runner and locked deployment')
+        lease = admission.lease(task_path, root, identity.attempt_id)
+    async with lease as reservation:
+        return await _run_attempt(identity, task_path=task_path, profile=profile, gateway_url=gateway_url,
+                                  runner_python=runner_python, root=root, registry=registry,
+                                  reward_profile=reward_profile, timeout=timeout, cleanup_timeout=cleanup_timeout,
+                                  max_output_tokens=max_output_tokens, runner_host=runner_host, sandbox=sandbox,
+                                  reservation=reservation, agent_gate=agent_gate)
+
+
+async def _run_attempt(identity, *, task_path, profile, gateway_url, runner_python, root, registry,
+                       reward_profile, timeout, cleanup_timeout, max_output_tokens, runner_host,
+                       sandbox, reservation, agent_gate=None):
     credential = secrets.token_urlsafe(32)
     project = str(Path(__file__).resolve().parents[3])
     env = CLAUDE_CODE_HARNESS.adapter.runner_environment(os.environ)
@@ -183,8 +200,10 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
     stderr = (root / "runner.stderr").open("wb")
     try:
         command = runner_command(runner_python, project, runner_host)
+        runner_env = env if reservation is None else {
+            **env, 'HARBORRL_SANDBOX_RESERVATION': json.dumps(reservation)}
         process = await asyncio.create_subprocess_exec(*command,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr, env=env)
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr, env=runner_env)
     except BaseException as exc:
         stderr.close()
         # A cancelled group kills sibling attempts while their runner process
@@ -204,11 +223,14 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
         req = {"identity": identity.to_dict(), "task_path": str(Path(task_path).resolve()), "profile": profile,
                "gateway_url": gateway_url, "credential": credential, "output": str(root / "runner"),
                "max_output_tokens": max_output_tokens}
+        if agent_gate is not None:
+            req['agent_gate'] = True
         profile_context = current()
         if profile_context['root'] and profile_context['settings']['mode'] != 'off':
             req['profiling'] = {'root': str(profile_context['root']), 'settings': profile_context['settings']}
+            if 'rollout_id' in profile_context:
+                req['profiling']['rollout_id'] = profile_context['rollout_id']
         if sandbox is not None:
-            from harborrl.trajectories.native import digest
             req.update(sandbox=sandbox, runtime_digest=digest(sandbox))
             timeout = (max(sandbox['create_timeout_s'], profile.get('environment_timeout_sec', 0))
                        + sandbox['cleanup_timeout_s'] * 2
@@ -228,6 +250,8 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
                 if event["type"] == "prepared":
                     if registered:
                         raise ValueError("duplicate prepared event")
+                    if agent_gate is not None and event.get('agent_gate') is not True:
+                        raise ValueError('Runner does not support gated agent start')
                     trial_id = event["trial_id"]
                     registry.register(identity, trial_id, credential=credential)
                     registered = True
@@ -240,6 +264,14 @@ async def run_attempt(identity, *, task_path, profile, gateway_url, runner_pytho
                 elif event["type"] == "event":
                     if not registered or event.get("trial_id") != trial_id:
                         raise ValueError("event trial identity mismatch")
+                    if agent_gate is not None:
+                        if event['event'] == 'agent-start':
+                            with Span('rollout.wait_agent'):
+                                await agent_gate.acquire()
+                            process.stdin.write(b'{"command":"agent"}\n')
+                            await process.stdin.drain()
+                        elif event['event'] == 'agent-end':
+                            agent_gate.release()
                 elif event["type"] in ("terminal", "cancelled"):
                     if not registered or event["trial_id"] != trial_id:
                         raise ValueError("terminal trial identity mismatch")

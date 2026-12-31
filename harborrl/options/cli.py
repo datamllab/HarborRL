@@ -14,7 +14,8 @@ from .validation import read_mapping, validate_paths
 from .wizard import build_config_bundle, publish_bundle
 
 DIMENSIONS = {"models": "models", "algorithms": "algorithms", "tasks": "task_providers",
-              "harnesses": "harnesses", "datasets": "datasets", "deployments": "deployment_presets",
+              "providers": "external_providers", "harnesses": "harnesses", "datasets": "datasets",
+              "deployments": "deployment_presets",
               "fields": "fields", "compat": "compatibility"}
 
 
@@ -151,6 +152,17 @@ def render_validation(result):
         print(f"  {row['status']}: {row['path']}: {row['message']}")
 
 
+def _render_providers(rows):
+    print("External lock producers (declarations only, no training support implied)")
+    if not rows:
+        print("  No readable declarations. Check the installation of your trusted provider package.")
+    for row in rows:
+        print(f"  {row['id']} (protocol v{row['protocol_version']}, {row['status']}) "
+              f"{row['package'] or '?'} {row['package_version'] or '?'}")
+        for field in ("capabilities", "dependencies", "required_fields"):
+            print(f"    {field}={', '.join(row[field]) or '-'}")
+
+
 def render_catalog(result):
     print("HarborRL options (catalog 1; training schema 2; deployment schema 1)")
     for name, value in result.items():
@@ -158,6 +170,11 @@ def render_catalog(result):
             continue
         if name == "fields" and len(result) > 3:
             print("fields: use 'harborrl options fields' for field descriptions")
+        elif name == "external_providers":
+            if len(result) > 3:
+                print(f"external_providers: {len(value)} declaration(s). See 'harborrl options providers'.")
+            else:
+                _render_providers(value)
         elif isinstance(value, list):
             print(f"{name}:")
             for row in value:
@@ -173,7 +190,8 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="harborrl")
     commands = parser.add_subparsers(dest="command", required=True)
     options = commands.add_parser("options", help="List supported configuration options")
-    options.add_argument("dimension", nargs="?", choices=DIMENSIONS)
+    options.add_argument("dimension", nargs="?", choices=DIMENSIONS,
+                         help="Use providers to list external lock producers without importing them")
     options.add_argument("--json", action="store_true")
     validate = commands.add_parser("validate", help="Validate offline; no runtime is started")
     validate.add_argument("config")

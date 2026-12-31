@@ -1,6 +1,7 @@
 """Locked math tasks and bounded exact-rational verification; never eval text."""
 import json
 import re
+import sys
 from fractions import Fraction
 from pathlib import Path
 
@@ -63,27 +64,32 @@ def _gsm_answer(response):
 
 
 def _latex_verify(response, reference):
-    try:
-        from math_verify import parse as mv_parse, verify as mv_verify
-    except ImportError as exc:
-        raise ValueError("math_latex_v1 requires the math_verify package") from exc
+    if sys.platform == "win32":
+        from harborrl.math._latex_windows import verify_windows
+    else:
+        try:
+            from math_verify import parse as mv_parse, verify as mv_verify
+        except ImportError as exc:
+            raise ValueError("math_latex_v1 requires the math_verify package") from exc
     record = {"verifier": "math_latex_v1", "input_digest": digest({"response": response, "reference": reference}),
               "status": "unparseable", "reward": 0.0, "parsed": None}
     if not isinstance(response, str) or len(response) > 16384:
         record["status"] = "unsupported"
         return record
-    try:
-        gold = mv_parse("$" + reference.strip() + "$")
-        answer = mv_parse(response)
-    except Exception:
-        return record
-    if not gold or not answer:
-        return record
-    try:
-        correct = bool(mv_verify(gold, answer))
-    except Exception:
-        return record
-    extracted = answer[0] if isinstance(answer, list) and answer else str(answer)
+    if sys.platform == "win32":
+        correct, extracted = verify_windows(response, reference)
+        if correct is None:
+            return record
+    else:
+        try:
+            gold = mv_parse("$" + reference.strip() + "$")
+            answer = mv_parse(response)
+            if not gold or not answer:
+                return record
+            correct = bool(mv_verify(gold, answer))
+        except Exception:
+            return record
+        extracted = answer[0] if isinstance(answer, list) and answer else str(answer)
     record.update(status="correct" if correct else "incorrect", reward=1.0 if correct else 0.0,
                   parsed=str(extracted)[:100])
     return record

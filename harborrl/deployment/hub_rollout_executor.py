@@ -21,10 +21,30 @@ import os
 import shutil
 import socket
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
+from harborrl.deployment.hub_protocol import RolloutCancelled
 from harborrl.gateway.server import Gateway, make_server
 from harborrl.gateway.trace import TraceRegistry
+from harborrl.profiling import Span, scope
+from harborrl.profiling.events import writer
+
+
+# The puller constructs a new executor per task. Only the first entry in a
+# worker process is marked, even if it fails or a second task overlaps it.
+_entry_lock = threading.Lock()
+_entry_pid = None
+
+
+def _first_in_process():
+    global _entry_pid
+    pid = os.getpid()
+    with _entry_lock:
+        if _entry_pid == pid:
+            return False
+        _entry_pid = pid
+        return True
 
 
 def local_ip():
@@ -58,11 +78,63 @@ def sampling_digest_for(max_output_tokens, stop=None):
     })
 
 
+class _HubGateway(Gateway):
+    # HTTP handlers have their own context. Legacy Hub batch IDs ('batch')
+    # do not encode a rollout number, so supply it at the request boundary.
+    def generate(self, token, payload):
+        with scope(rollout_id=self.rollout_id):
+            return super().generate(token, payload)
+
+
+class _LimitedBackend:
+    """Share only generation permits across the worker's independent gateways."""
+
+    def __init__(self, backend, permits, gate=None, cancel=None):
+        self.backend = backend
+        self.permits = permits
+        self.gate = gate
+        self.cancel = cancel
+
+    def count_tokens(self, converted):
+        return self.backend.count_tokens(converted)
+
+    def generate(self, converted, identity, response_id):
+        with self.permits:
+            if self.gate is not None and (not self.gate.granted.value or self.gate.finished.value
+                                          or (self.cancel is not None and self.cancel.is_set())):
+                raise ValueError('generation outside active agent lease')
+            return self.backend.generate(converted, identity, response_id)
+
+
+async def _cancellable_attempt(attempt, cancel_event):
+    """Cancel once, then await the coordinator's asynchronous cleanup in full."""
+    import asyncio
+
+    task = asyncio.create_task(attempt)
+    while not task.done():
+        if cancel_event.is_set():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            raise RolloutCancelled
+        # Both thread and process events support is_set(). Never park a
+        # thread in event.wait() after a normally completed attempt.
+        await asyncio.wait((task,), timeout=.1)
+    return task.result()
+
+
 class RolloutExecutor:
     """Run one rollout attempt request against a locally hosted gateway."""
 
     def __init__(self, *, run_root, task_path, profile, runner_python, source_dir,
-                 gateway_host=None, tracing=True, log=print):
+                 gateway_host=None, tracing=True, log=print, inference_permits=None, agent_gate=None):
+        self.inference_permits = inference_permits
+        self.agent_gate = agent_gate
+        self.invalid_tool_json = os.environ.get('HARBORRL_HUB_INVALID_TOOL_JSON', 'strict')
+        if self.invalid_tool_json not in ('strict', 'verbatim_text'):
+            raise ValueError('HARBORRL_HUB_INVALID_TOOL_JSON must be strict or verbatim_text')
         self.run_root = Path(run_root)
         self.task_path = Path(task_path)
         self.profile = profile
@@ -72,117 +144,148 @@ class RolloutExecutor:
         self.tracing = tracing
         self.log = log
 
-    def execute(self, group_request):
-        from harborrl.profiling import Span, scope
+    def execute(self, group_request, *, cancel_event=None):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RolloutCancelled
         profiling = group_request.get('profiling', {})
         with scope(root=profiling.get('root'), settings=profiling.get('settings'), role='hub_worker',
-                   rollout_id=group_request.get('rollout_id')), Span('rollout.hub_attempt'):
-            return self._execute(group_request)
+                   rollout_id=group_request.get('rollout_id')):
+            with Span('rollout.hub_attempt', first_in_process=_first_in_process()):
+                if cancel_event is None:
+                    return self._execute(group_request)
+                return self._execute(group_request, cancel_event=cancel_event)
 
-    def _execute(self, group_request):
+    def _execute(self, group_request, *, cancel_event=None):
         """Execute one attempt request; returns a result dict for the hub."""
-        import asyncio
+        stage = Span if writer() is not None else nullcontext
+        with stage('rollout.hub.import_asyncio'):
+            import asyncio
 
-        shared_root = os.environ.get('HARBORRL_HUB_ATTEMPT_MIRROR', '').strip()
-        if not shared_root or not Path(shared_root).is_absolute():
-            raise ValueError(
-                'HARBORRL_HUB_ATTEMPT_MIRROR must be an absolute shared directory '
-                'visible at the same path to workers and trainer')
+        with stage('rollout.hub.prepare'):
+            shared_root = os.environ.get('HARBORRL_HUB_ATTEMPT_MIRROR', '').strip()
+            if not shared_root or not Path(shared_root).is_absolute():
+                raise ValueError(
+                    'HARBORRL_HUB_ATTEMPT_MIRROR must be an absolute shared directory '
+                    'visible at the same path to workers and trainer')
 
-        task_id = group_request.get('task_id') or 'rollout_' + __import__('secrets').token_hex(8)
-        run_id = group_request.get('run_id', 'adhoc')
-        group_id = group_request.get('group_id', task_id)
-        slot_id = str(group_request.get('slot_id', '0'))
+            from harborrl.rollout.harbor_job.shared_sandbox import worker_sandbox
+            sandbox, admission = worker_sandbox(group_request.get('sandbox'))
+            task_id = group_request.get('task_id') or 'rollout_' + __import__('secrets').token_hex(8)
+            run_id = group_request.get('run_id', 'adhoc')
+            group_id = group_request.get('group_id', task_id)
+            slot_id = str(group_request.get('slot_id', '0'))
 
-        attempt_id = f'{task_id}-{slot_id}'
-        # run_attempt creates the attempt root itself (exist_ok=False) and
-        # must stay its only owner; pre-creating it here made every retry
-        # fail with FileExistsError.
-        attempt_root = self.run_root / attempt_id
+            attempt_id = f'{task_id}-{slot_id}'
+            if admission is not None and Path(attempt_id).name != attempt_id:
+                raise ValueError('invalid shared sandbox attempt name')
+            # run_attempt creates the attempt root itself (exist_ok=False) and
+            # must stay its only owner; pre-creating it here made every retry
+            # fail with FileExistsError.
+            attempt_root = self.run_root / attempt_id
 
-        trace_root = attempt_root / 'traces'
-        registry = TraceRegistry(trace_root)
+            trace_root = attempt_root / 'traces'
+            registry = TraceRegistry(trace_root)
+            model_tag = group_request.get('model_tag', 'qwen3-8B')
 
-        model_tag = group_request.get('model_tag', 'qwen3-8B')
-        from harborrl.math_registry import MATH_REGISTRY
-        model = MATH_REGISTRY.model_for_preset(model_tag)
+        with stage('rollout.hub.import_registry'):
+            from harborrl.math_registry import MATH_REGISTRY
+        with stage('rollout.hub.select_model'):
+            model = MATH_REGISTRY.model_for_preset(model_tag)
 
         backend = group_request.get('backend')
         if backend is None and group_request.get('synthetic'):
             # Transport-only verification: generate without a serving pool.
-            from .hub_synthetic_backend import SyntheticServingBackend
-            backend = SyntheticServingBackend(
-                context=group_request.get('max_context', 32768))
+            with stage('rollout.hub.import_synthetic'):
+                from .hub_synthetic_backend import SyntheticServingBackend
+            with stage('rollout.hub.backend'):
+                backend = SyntheticServingBackend(
+                    context=group_request.get('max_context', 32768))
         if backend is None:
             # A live rollout needs a serving pool; the hub does not carry one,
             # so the caller must supply an endpoint for real generation.
-            endpoint = group_request.get('serving_endpoint')
-            if not endpoint:
-                raise ValueError(
-                    'rollout execution requires serving_endpoint (or an injected backend)')
+            with stage('rollout.hub.endpoint'):
+                endpoint = group_request.get('serving_endpoint')
+                if not endpoint:
+                    raise ValueError(
+                        'rollout execution requires serving_endpoint (or an injected backend)')
             # The tokenizer cannot cross JSON, so load it locally from the
             # checkpoint and verify it still matches the run's lock digests.
-            from transformers import AutoTokenizer
-            ckpt = group_request.get('hf_ckpt')
-            if not ckpt:
-                raise ValueError('live rollout requires hf_ckpt to load the tokenizer')
-            tokenizer = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
-            from harborrl.rollout.runtime import tokenizer_fingerprint
-            tok_digest, tpl_digest = tokenizer_fingerprint(tokenizer)
-            expect_tok = group_request.get('tokenizer_digest')
-            expect_tpl = group_request.get('template_digest')
-            if expect_tok and tok_digest != expect_tok:
-                raise ValueError(f'tokenizer digest mismatch: {tok_digest} != {expect_tok}')
-            if expect_tpl and tpl_digest != expect_tpl:
-                raise ValueError(f'template digest mismatch: {tpl_digest} != {expect_tpl}')
-            from harborrl.gateway.sglang_backend import SGLangBackend
-            audited = group_request.get('audited_raw_logprobs', False)
-            if type(audited) is not bool:
-                raise ValueError('audited_raw_logprobs must be boolean')
-            backend = SGLangBackend(
-                endpoint, tokenizer, model.adapter,
-                tokenizer_digest=tok_digest, template_digest=tpl_digest,
-                max_context=group_request.get('max_context', 32768),
-                audited_raw_logprobs=audited)
+            with stage('rollout.hub.import_transformers'):
+                from transformers import AutoTokenizer
+            with stage('rollout.hub.tokenizer_load'):
+                ckpt = group_request.get('hf_ckpt')
+                if not ckpt:
+                    raise ValueError('live rollout requires hf_ckpt to load the tokenizer')
+                tokenizer = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
+            with stage('rollout.hub.import_runtime'):
+                from harborrl.rollout.runtime import tokenizer_fingerprint
+            with stage('rollout.hub.tokenizer_fingerprint'):
+                tok_digest, tpl_digest = tokenizer_fingerprint(tokenizer)
+                expect_tok = group_request.get('tokenizer_digest')
+                expect_tpl = group_request.get('template_digest')
+                if expect_tok and tok_digest != expect_tok:
+                    raise ValueError(f'tokenizer digest mismatch: {tok_digest} != {expect_tok}')
+                if expect_tpl and tpl_digest != expect_tpl:
+                    raise ValueError(f'template digest mismatch: {tpl_digest} != {expect_tpl}')
+            with stage('rollout.hub.import_sglang_backend'):
+                from harborrl.gateway.sglang_backend import SGLangBackend
+            with stage('rollout.hub.backend'):
+                audited = group_request.get('audited_raw_logprobs', False)
+                if type(audited) is not bool:
+                    raise ValueError('audited_raw_logprobs must be boolean')
+                backend = SGLangBackend(
+                    endpoint, tokenizer, model.adapter,
+                    tokenizer_digest=tok_digest, template_digest=tpl_digest,
+                    max_context=group_request.get('max_context', 32768),
+                    audited_raw_logprobs=audited, invalid_tool_json=self.invalid_tool_json)
 
-        max_output_tokens = group_request.get('max_output_tokens', 8192)
-        gateway = Gateway(registry, backend, model=self.profile.get('model', 'policy'),
-                          profiling=group_request.get('profiling', {}).get('settings'),
-                          profile_root=group_request.get('profiling', {}).get('root'),
-                          max_output_tokens=max_output_tokens)
-        server = make_server(gateway, host='0.0.0.0', port=0)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True,
-                                  name=f'hub-gateway-{task_id}')
-        thread.start()
+        if self.inference_permits is not None:
+            backend = _LimitedBackend(backend, self.inference_permits, self.agent_gate, cancel_event)
 
-        advertised = f'http://{self.gateway_host}:{port}'
-        self.log(f'[ROLLOUT] gateway up at {advertised} (attempt {attempt_id})')
+        with stage('rollout.hub.gateway'):
+            max_output_tokens = group_request.get('max_output_tokens', 8192)
+            gateway = _HubGateway(registry, backend, model=self.profile.get('model', 'policy'),
+                              profiling=group_request.get('profiling', {}).get('settings'),
+                              profile_root=group_request.get('profiling', {}).get('root'),
+                              max_output_tokens=max_output_tokens)
+            gateway.rollout_id = group_request.get('rollout_id')
+            bind = '127.0.0.1' if self.gateway_host == '127.0.0.1' else '0.0.0.0'
+            server = make_server(gateway, host=bind, port=0)
+            if self.agent_gate is not None:
+                # server_close must drain pending handlers before the supervisor
+                # can reuse this slot's gate or acknowledge a cancelled lease.
+                server.daemon_threads = False
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True,
+                                      name=f'hub-gateway-{task_id}')
+            thread.start()
+
+            advertised = f'http://{self.gateway_host}:{port}'
+            self.log(f'[ROLLOUT] gateway up at {advertised} (attempt {attempt_id})')
 
         try:
-            from harborrl.rollout.harbor_job.coordinator import run_attempt
-            from harborrl.trajectories.native import Identity, RewardProfile, digest
+            with stage('rollout.hub.import_coordinator'):
+                from harborrl.rollout.harbor_job.coordinator import run_attempt
+                from harborrl.trajectories.native import Identity, RewardProfile, digest
 
-            identity = Identity(
-                run_id=run_id,
-                batch_id=group_request.get('batch_id', 'batch'),
-                group_id=group_id,
-                slot_id=slot_id,
-                attempt_id=attempt_id,
-                trajectory_id=group_request.get('trajectory_id', f'traj-{slot_id}'),
-                task_digest=group_request.get('task_digest', ''),
-                policy_version=group_request.get('policy_version', '1'),
-                harness_digest=digest(self.profile),
-                reward_digest=RewardProfile().digest,
-                sampling_digest=group_request.get('sampling_digest')
-                or sampling_digest_for(max_output_tokens, group_request.get('stop')),
-            )
+            with stage('rollout.hub.prepare_attempt'):
+                reward_profile = RewardProfile(**group_request.get('reward_profile', {}))
+                identity = Identity(
+                    run_id=run_id,
+                    batch_id=group_request.get('batch_id', 'batch'),
+                    group_id=group_id,
+                    slot_id=slot_id,
+                    attempt_id=attempt_id,
+                    trajectory_id=group_request.get('trajectory_id', f'traj-{slot_id}'),
+                    task_digest=group_request.get('task_digest', ''),
+                    policy_version=group_request.get('policy_version', '1'),
+                    harness_digest=digest(self.profile),
+                    reward_digest=reward_profile.digest,
+                    sampling_digest=group_request.get('sampling_digest')
+                    or sampling_digest_for(max_output_tokens, group_request.get('stop')),
+                )
 
-            sandbox = group_request.get('sandbox') or None
-            reward_profile = RewardProfile(
-                **group_request['reward_profile']) if group_request.get('reward_profile') else RewardProfile()
-
-            ir = asyncio.run(run_attempt(
+            attempt = run_attempt(
                 identity,
                 task_path=str(self.task_path),
                 profile=self.profile,
@@ -193,7 +296,10 @@ class RolloutExecutor:
                 reward_profile=reward_profile,
                 max_output_tokens=max_output_tokens,
                 sandbox=sandbox,
-            ))
+                **({'admission': admission} if admission is not None else {}),
+                **({'agent_gate': self.agent_gate} if self.agent_gate is not None else {}),
+            )
+            ir = asyncio.run(attempt if cancel_event is None else _cancellable_attempt(attempt, cancel_event))
             ir_path = attempt_root / 'trajectory.v2.json'
             ir_sha = digest(ir)
             reward = ir.get('evaluation', {}).get('training_reward')

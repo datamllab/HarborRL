@@ -26,7 +26,9 @@ def check(cfg):
     if not {'timeout', 'envs', 'working_directory'} <= RunCommandOpts.model_fields.keys():
         raise ValueError('unsupported SDK command options')
     checksum = None
-    if cfg['installation']:
+    if cfg['installation'] and cfg['installation']['mode'] == 'image_binary':
+        result['binary_check'] = 'deferred_to_agent_install'
+    elif cfg['installation']:
         with Path(cfg['installation']['binary']).open('rb') as source:
             checksum = hashlib.file_digest(source, 'sha256').hexdigest()
         if checksum != cfg['installation']['sha256']:

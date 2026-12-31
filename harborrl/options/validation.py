@@ -1,4 +1,6 @@
 """Offline checks composed from the authoritative configuration validators."""
+import os
+import posixpath
 from copy import deepcopy
 from pathlib import Path
 
@@ -36,10 +38,9 @@ def cross_checks(training, deployment):
         if not condition:
             checks.append(check(path, "failed", "inconsistent", message))
 
-    gpu = deployment["gpu_target"]
-    require(training["deployment"]["num_gpus"] <= gpu["expected_gpus"],
-            "deployment.gpu_target.expected_gpus", "Expected GPU count is below the training budget")
-    if deployment["manager"]["mode"] != "service":
+    for path, message in schema.training_conflicts(training, deployment):
+        checks.append(check(f"deployment.{path}", "failed", "inconsistent", message))
+    if training["execution"]["backend"] == "text_math" or deployment["manager"]["mode"] != "service":
         return checks
     manager, rollout, harbor = deployment["manager"], deployment["rollout"], training["harbor"]
     for key, other in (("host", "bind"), ("port", "gateway_port"), ("advertised_url", "gateway_url")):
@@ -60,8 +61,9 @@ def cross_checks(training, deployment):
         destinations = [schema.destination(worker["ssh"]) for worker in workers]
         require(harbor["workers"] == destinations, "training.harbor.workers",
                 "Must match deployment worker destinations in order")
-        import os
-        require(os.path.normpath(harbor["python"]) == os.path.normpath(workers[0]["runner_python"]),
+        runner_python = workers[0]["runner_python"]
+        normpath = posixpath.normpath if posixpath.isabs(runner_python) else os.path.normpath
+        require(normpath(harbor["python"]) == normpath(runner_python),
                 "training.harbor.python",
                 "Must match the deployment's first runner_python")
     return checks
@@ -71,7 +73,7 @@ def _local_file(checks, path, label, *, directory=False):
     target = Path(path)
     exists = target.is_dir() if directory else target.is_file()
     checks.append(check(label, "passed" if exists else "failed", "local_path",
-                        "Local path exists" if exists else "Required local path is missing"))
+                        "Local path exists" if exists else f"Required local path is missing: {label} ({target})"))
 
 
 def _file_checks(training, deployment):
@@ -79,12 +81,19 @@ def _file_checks(training, deployment):
     manager = deployment["manager"]
     _local_file(checks, manager["source_dir"], "deployment.manager.source_dir", directory=True)
     _local_file(checks, manager["controller_python"], "deployment.manager.controller_python")
-    for label, function in (
-        ("training.harness.profile", lambda: native.validate_files(training)),
-        ("training.tasks.catalog", lambda: native.catalog(training)),
-    ):
+    math = training["execution"]["backend"] == "text_math"
+    if math:
+        from harborrl.math.config import validate_files
+
+        references = [("training.tasks.path", validate_files)]
+        for section in ("teacher", "process_reward"):
+            if section in training:
+                _local_file(checks, training[section]["checkpoint"], f"training.{section}.checkpoint", directory=True)
+    else:
+        references = [("training.harness.profile", native.validate_files), ("training.tasks.catalog", native.catalog)]
+    for label, function in references:
         try:
-            function()
+            function(training)
         except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
             checks.append(check(label, "failed", "local_reference", str(exc)))
         else:
@@ -93,6 +102,8 @@ def _file_checks(training, deployment):
     if gpu["transport"] == "local":
         for key in ("checkpoint", "reference"):
             _local_file(checks, training["model"][key], f"training.model.{key}", directory=True)
+        if training["training"].get("resume"):
+            _local_file(checks, training["training"]["resume"], "training.training.resume", directory=True)
         _local_file(checks, gpu["train_python"], "deployment.gpu_target.train_python")
         _local_file(checks, gpu["source_dir"], "deployment.gpu_target.source_dir", directory=True)
         if gpu.get("environment_file"):
@@ -100,6 +111,8 @@ def _file_checks(training, deployment):
     else:
         checks.append(check("deployment.gpu_target", "deferred", "remote_paths",
                             "Model, interpreter and source paths belong to the GPU target"))
+    if math:
+        return checks
     if training["harbor"].get("runner_transport", "ssh") == "local":
         _local_file(checks, training["harbor"]["python"], "training.harbor.python")
     else:
@@ -131,13 +144,27 @@ def _file_checks(training, deployment):
     return checks
 
 
+def _validate_training(training, config_path):
+    config = deepcopy(training)
+    path = Path(config_path).resolve()
+    if isinstance(config, dict) and config.get("execution", {}).get("backend") == "text_math":
+        from harborrl.math.config import load_config
+
+        return load_config(config, path, check_files=False)
+    return native.validate(config, path)
+
+
 def validate_mappings(training, deployment, *, config_path, check_files=False, source="explicit"):
     checks = []
     normalized = {}
-    for name, function in (
-        ("training", lambda: native.validate(deepcopy(training), Path(config_path).resolve())),
-        ("deployment", lambda: schema.validate(deepcopy(deployment))),
-    ):
+    validators = [("training", lambda: _validate_training(training, config_path))]
+    if deployment is None and source == "embedded-local":
+        validators.append(("deployment", lambda: schema.embedded_for_training(normalized["training"])))
+    else:
+        validators.append(("deployment", lambda: schema.validate(deepcopy(deployment))))
+    for name, function in validators:
+        if name == "deployment" and deployment is None and "training" not in normalized:
+            continue
         try:
             normalized[name] = function()
         except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
@@ -160,11 +187,10 @@ def validate_paths(config_path, deployment_path=None, *, check_files=False):
         training = read_mapping(config_path)
         deployment, source = schema.load_deployment(deployment_path)
         if source == "embedded-local":
-            normalized = native.validate(deepcopy(training), Path(config_path).resolve())
-            deployment = schema.embedded_local(run_root=normalized["output"]["root"],
-                workers=normalized["harbor"]["workers"], expected_gpus=normalized["deployment"]["num_gpus"])
-        # The legacy validator omits an optional null key from its normalized output.
-        deployment["gpu_target"].setdefault("environment_file", None)
+            deployment = None
+        else:
+            # The legacy validator omits an optional null key from its normalized output.
+            deployment["gpu_target"].setdefault("environment_file", None)
         return validate_mappings(training, deployment, config_path=config_path,
                                  check_files=check_files, source=source)
     except (ValueError, TypeError, KeyError, OSError, AttributeError, yaml.YAMLError) as exc:

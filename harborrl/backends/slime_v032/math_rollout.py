@@ -39,9 +39,9 @@ def _request(url, payload=None):
         return json.load(response)
 
 
-def _pool(endpoint):
+def _pool(endpoint, members=None):
     from harborrl.backends.slime_v032.rollout_service_client import fetch_pool_states
-    states = fetch_pool_states(endpoint)
+    states = fetch_pool_states(endpoint, members=members)
     versions = {state['weight_version'] for state in states}
     if len(versions) != 1 or any(not state['healthy'] for state in states):
         raise ValueError('math rollout requires one healthy synchronized policy pool')
@@ -150,8 +150,11 @@ def build_batch(args, samples):
 async def _generate(args, rollout_id, groups):
     from slime.utils.processing_utils import load_tokenizer
     tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
-    endpoint = f'http://{args.sglang_router_ip}:{args.sglang_router_port}'
-    before, version = await asyncio.to_thread(_pool, endpoint)
+    from harborrl.platform.ray_cluster import router_endpoint
+    endpoint = router_endpoint(args)
+    members = getattr(args, 'harborrl_ray_hosts', None)
+    pool_args = (endpoint, members) if members else (endpoint,)
+    before, version = await asyncio.to_thread(_pool, *pool_args)
     algorithm = os.environ.get('HARBORRL_MATH_ALGORITHM', 'grpo')
     settings = dapo.environment(args.rollout_max_response_len) if algorithm == 'dapo' else None
     teacher = teacher_api.load(os.environ['HARBORRL_OPD_TEACHER']) if algorithm == 'opd' else None
@@ -253,9 +256,13 @@ async def _generate(args, rollout_id, groups):
         group_rollout_id = group_index if settings is not None else rollout_id * args.rollout_batch_size + group_index
         pending.extend(one(sample, group_key, group_rollout_id) for sample in group)
     samples = await asyncio.gather(*pending)
-    after, after_version = await asyncio.to_thread(_pool, endpoint)
+    after, after_version = await asyncio.to_thread(_pool, *pool_args)
     if before != after or after_version != version:
         raise ValueError('policy pool changed during synchronous math rollout')
+    if getattr(args, 'harborrl_final_pool_readback', False) and rollout_id == args.num_rollout - 1:
+        # Text math normally has no pool journal. Reuse the live pre-update observation.
+        from harborrl.platform.policy_pool import publish_pool
+        publish_pool(after, version)
     if teacher is not None and await asyncio.to_thread(teacher_api.check, teacher) != teacher_before:
         raise ValueError('OPD teacher changed during scoring')
     if process is not None and await asyncio.to_thread(prm_api.check, process) != process_before:
@@ -321,6 +328,8 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False):
         raise ValueError(f'DAPO refill exhausted after {limit} batches: '
                          f'{len(selection["accepted"])} accepted groups; see {root}')
     batch = build_batch(args, samples)
+    from harborrl.backends.slime_v032.update_observer import record_batch
+    record_batch(args, rollout_id, batch)
     publish(root / 'evidence.json', [sample.metadata for sample in samples])
     publish(root / 'batch.json', {**asdict(batch), 'policy_versions': sorted(batch.policy_versions)})
     statuses = [sample.metadata['math_evidence']['verification']['status'] for sample in samples]

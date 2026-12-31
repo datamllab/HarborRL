@@ -23,7 +23,7 @@ from harborrl.trajectories.native import (
 SERVICE_SCHEMA = "harborrl-rollout-service-v1"
 
 
-def fetch_pool_states(endpoint, *, timeout=120, opener=None):
+def fetch_pool_states(endpoint, *, timeout=120, opener=None, members=None):
     """Read the serving pool states directly from the SGLang router.
 
     Mirrors SGLangBackend.pool_states without a tokenizer: the GPU job calls
@@ -42,6 +42,12 @@ def fetch_pool_states(endpoint, *, timeout=120, opener=None):
     workers = get(endpoint + "/workers").get("workers")
     if not isinstance(workers, list) or not workers:
         raise ServiceRolloutError("serving router returned no workers")
+    if members is not None:
+        from harborrl.platform.policy_pool import validate_worker_routes
+        try:
+            validate_worker_routes(workers, members)
+        except ValueError:
+            raise ServiceRolloutError('invalid engine membership for this Ray allocation') from None
     states = []
     for worker in workers:
         engine = worker.get("url") if isinstance(worker, dict) else None

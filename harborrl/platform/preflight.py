@@ -17,25 +17,23 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from harborrl.config import ROOT
+from harborrl.config.gpu import local_gpus
+from harborrl.deployment.preflight import gpu_indices, preflight as deployment_preflight
+from harborrl.deployment.training_target import gpu_process_environment
+from harborrl.platform.ray_cluster import job_address, reject_auth_overrides, validate_job_auth
 
 
 def _deployment(plan):
     return (plan.get("deployment") or {}).get("config")
 
 
-def doctor(plan):
-    if plan['config']['execution']['backend'] == 'text_math':
-        return _math_doctor(plan)
-    return _doctor(plan)
-
-
 def _math_doctor(plan):
     """Use the shared backend probes without invoking Harbor task workers."""
     config = plan['config']
-    from harborrl.math.data import load_tasks
+    from harborrl.math.config import validate_files
     checks = []
     try:
-        rows = load_tasks(config['tasks']['path'])
+        rows = validate_files(config)
         checks.append({'service': 'locked math tasks', 'ok': True, 'count': len(rows)})
     except (ValueError, OSError, TypeError) as exc:
         checks.append({'service': 'locked math tasks', 'ok': False, 'detail': str(exc)})
@@ -54,25 +52,84 @@ def _math_doctor(plan):
             checks.append({'service': 'frozen PRM identity', 'ok': True})
         except (ValueError, OSError, TypeError, KeyError) as exc:
             checks.append({'service': 'frozen PRM identity', 'ok': False, 'detail': str(exc)})
-    return checks + _doctor(plan, math_only=True)
+    return checks
 
 
-def _doctor(plan, *, math_only=False):
+def ray_doctor(topology):
+    """Probe in isolation only for standalone doctor. Never print Ray diagnostics."""
+    check = {'resource': 'Ray cluster', 'ok': False}
+    try:
+        env = gpu_process_environment(topology['num_nodes'])
+        env.update(NUM_NODES=str(topology['num_nodes']),
+                   GPUS_PER_NODE=str(topology['gpus_per_node']), RAY_ADDRESS=job_address(topology['num_nodes']))
+    except ValueError as exc:
+        return {**check, 'detail': str(exc)}
+    try:
+        subprocess.run([sys.executable, '-m', 'harborrl.platform.ray_cluster'], env=env,
+                       cwd=ROOT, timeout=45, check=True, capture_output=True)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return {**check, 'detail': 'verify job RAY_ADDRESS, GPU head and exact active Ray GPU node shape'}
+    return {**check, 'ok': True}
+
+
+def _gpu_budget(required, *, devices=None, exact=False):
+    check = {"resource": "visible GPU budget", "required": required, "ok": False}
+    if devices is None:
+        if not shutil.which("nvidia-smi"):
+            return {**check, "detail": "nvidia-smi unavailable"}
+        try:
+            result = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+                                    capture_output=True, text=True, timeout=10, check=True)
+        except (subprocess.SubprocessError, OSError) as exc:
+            return {**check, "detail": str(exc)}
+        devices = gpu_indices(result.stdout)
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    count = len(devices)
+    if visible is not None:
+        selected = set()
+        for item in visible.split(","):
+            item = item.strip()
+            if item not in devices and not item.startswith(("GPU-", "MIG-")):
+                break
+            selected.add(item)
+        count = min(count, len(selected))
+    field = 'gpus_per_node' if exact else 'num_gpus'
+    return {**check, "available": count, "ok": count == required if exact else count >= required,
+            "detail": f"{count} visible GPUs, deployment.{field}={required}"}
+
+
+def doctor(plan, *, hub_worker=False):
     config = plan["config"]
+    topology = config["deployment"]
+    multi_node = topology.get('num_nodes', 1) > 1
+    math_only = config['execution']['backend'] == 'text_math'
     checks = []
     deployment = _deployment(plan)
     # Embedded-local is a compatibility record, not an opt-in: only an
     # explicit deployment file activates the topology layers.
     explicit = deployment is not None and plan.get("deployment", {}).get(
         "source", "embedded-local") != "embedded-local"
-    local_gpu = deployment is None or deployment["gpu_target"]["transport"] == "local"
+    local_gpu = hub_worker or deployment is None or deployment["gpu_target"]["transport"] == "local"
     legacy_workers = (not explicit) or deployment["rollout"]["provider"] in (
         "embedded", "sandbox", "hub_pull")
 
-    if explicit:
-        from harborrl.deployment.preflight import preflight as deployment_preflight
-        checks.extend(deployment_preflight(plan, deployment, live=True))
-        if not local_gpu:
+    try:
+        reject_auth_overrides(plan.get('environment', {}))
+        if local_gpu:
+            validate_job_auth()
+            if multi_node:
+                job_address(topology['num_nodes'])
+    except ValueError as exc:
+        return [{'resource': 'Ray head', 'ok': False, 'detail': str(exc)}]
+
+    if explicit or (multi_node and deployment):
+        hub_submit = deployment['manager']['mode'] == 'hub' and not hub_worker
+        checks = deployment_preflight(plan, deployment, live=explicit and not hub_submit, hub_worker=hub_worker)
+        if hub_submit or (multi_node and any(c.get('role') == 'deployment' and not c['ok'] for c in checks)):
+            return checks
+        if not explicit:
+            checks = []
+        elif not local_gpu:
             checks.append({
                 "role": "gpu_target", "machine": deployment["gpu_target"]["id"],
                 "check": "gpu_target.training_dependencies", "ok": True,
@@ -80,11 +137,14 @@ def _doctor(plan, *, math_only=False):
                           "by slime_train.sh at GPU job startup on the GPU machine",
             })
 
-    runner = Path(config.get("harbor", {}).get("python", '/nonexistent'))
-    if not math_only:
-        checks.append({"path": "harbor.python", "ok": runner.is_file()})
-    from harborrl.rollout.harbor_job.coordinator import runner_command
-    if not math_only and legacy_workers and runner.is_file():
+    if math_only:
+        checks.extend(_math_doctor(plan))
+    else:
+        runner = Path(config['harbor']['python'])
+        runner_ok = runner.is_file()
+        checks.append({"path": "harbor.python", "ok": runner_ok})
+    if not math_only and legacy_workers and runner_ok:
+        from harborrl.rollout.harbor_job.coordinator import runner_command
         workers = ([None] if config['harbor'].get('runner_transport') == 'local'
                    else config['harbor']['workers'])
         for worker in workers:
@@ -132,8 +192,10 @@ def _doctor(plan, *, math_only=False):
         paths.append(('training.resume', config['training']['resume']))
     if math_only and config['algorithm']['name'] == 'opd':
         paths.append(('teacher.checkpoint', config['teacher']['checkpoint']))
+    if math_only and 'process_reward' in config:
+        paths.append(('process_reward.checkpoint', config['process_reward']['checkpoint']))
     for key, path in paths:
-        checks.append({"path": key, "ok": Path(path).exists()})
+        checks.append({"path": key, "ok": Path(path).is_dir() if math_only else Path(path).exists()})
 
     model_config = Path(config["model"]["checkpoint"]) / "config.json"
     if model_config.is_file():
@@ -141,23 +203,23 @@ def _doctor(plan, *, math_only=False):
             model = json.loads(model_config.read_text())
             heads = model.get("num_attention_heads", 0)
             kv_heads = model.get("num_key_value_heads", heads)
-            for tp in {config["deployment"]["actor_tensor_parallel_size"],
-                       config["deployment"]["rollout_gpus_per_engine"]}:
+            for tp in {topology["actor_tensor_parallel_size"], topology["rollout_gpus_per_engine"]}:
                 checks.append({"model_tp": tp, "ok": bool(
                     heads and kv_heads and heads % tp == 0 and (kv_heads % tp == 0 or tp % kv_heads == 0))})
         except (OSError, ValueError, TypeError) as exc:
             checks.append({"path": "model.config", "ok": False, "detail": str(exc)})
 
-    from harborrl.tasks.catalog import catalog
-    try:
-        entries = [] if math_only else catalog(config)
-        for entry in entries:
-            # catalog() already checks the complete task tree against its lock.
-            checks.append({"task": entry["id"], "ok": True, "detail": []})
-    except (ValueError, OSError, TypeError) as exc:
-        checks.append({"service": "native catalog", "ok": False, "detail": str(exc)})
+    if not math_only:
+        from harborrl.tasks.catalog import catalog
+        try:
+            for entry in catalog(config):
+                checks.append({"task": entry["id"], "ok": True, "detail": []})
+        except (ValueError, OSError, TypeError) as exc:
+            checks.append({"service": "native catalog", "ok": False, "detail": str(exc)})
 
     if local_gpu:
+        from harborrl.backends.slime_v032.versions import MEGATRON_COMMIT, SGLANG_IMAGE_TAG, SLIME_COMMIT
+
         for package in ("ray", "torch", "sglang", "transformers"):
             try:
                 version = importlib.metadata.version(package)
@@ -165,17 +227,11 @@ def _doctor(plan, *, math_only=False):
                 version = None
             checks.append({"dependency": package, "version": version, "ok": version is not None})
 
-    from harborrl.backends.slime_v032.versions import (
-        MEGATRON_COMMIT,
-        SGLANG_IMAGE_TAG,
-        SLIME_COMMIT,
-    )
-    if local_gpu:
         slime_dir = os.environ.get("SLIME_DIR", "").strip()
         slime_path = Path(slime_dir) if slime_dir else None
-        checks.append({"path": "SLIME_DIR", "ok": bool(slime_path and slime_path.is_dir()),
-                       "detail": slime_dir or "not set"})
-        if slime_path and slime_path.is_dir():
+        slime_ok = bool(slime_path and slime_path.is_dir())
+        checks.append({"path": "SLIME_DIR", "ok": slime_ok, "detail": slime_dir or "not set"})
+        if slime_ok:
             checks.append({"path": "slime entrypoint", "ok": (slime_path / "train.py").is_file()})
             preset = slime_path / "scripts" / "models" / f"{config['model']['args_file']}.sh"
             checks.append({"path": "slime model preset", "ok": preset.is_file(), "detail": str(preset)})
@@ -226,33 +282,19 @@ def _doctor(plan, *, math_only=False):
             checks.append({"service": "sglang image", "ok": sglang_image.endswith(SGLANG_IMAGE_TAG),
                            "detail": sglang_image})
 
-        if shutil.which("nvidia-smi"):
-            try:
-                result = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-                                        capture_output=True, text=True, timeout=10, check=True)
-                visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-                count = (len([item for item in visible.split(",") if item.strip() and item.strip() != "-1"])
-                         if visible is not None else len(result.stdout.splitlines()))
-                checks.append({"resource": "visible GPU budget", "available": count,
-                               "ok": count >= config["deployment"]["num_gpus"]})
-            except (subprocess.SubprocessError, OSError) as exc:
-                checks.append({"resource": "visible GPU budget", "ok": False, "detail": str(exc)})
-        else:
-            checks.append({"resource": "visible GPU budget", "ok": False, "detail": "nvidia-smi unavailable"})
+        devices = next((c['gpu_indices'] for c in checks if 'gpu_indices' in c), None)
+        checks.append(_gpu_budget(local_gpus(topology), devices=devices, exact=multi_node))
 
-    if config["training"]["backend_contract"] != "slime-legacy":
-        from harborrl.backends.slime_v032.launcher import hook_modules
-        modules = hook_modules()
-        if math_only:
-            modules.update(rollout='harborrl.backends.slime_v032.math_rollout',
-                           converter='harborrl.backends.slime_v032.math_rollout')
-            if config['algorithm']['name'] == 'opd':
-                modules.update(advantage='harborrl.backends.slime_v032.opd',
-                               loss='harborrl.backends.slime_v032.opd')
-            elif config['algorithm']['name'] == 'dapo':
-                modules.update(loss='harborrl.backends.slime_v032.dapo')
-            elif 'process_reward' in config:
-                modules.update(advantage='harborrl.backends.slime_v032.prm')
+    from harborrl.backends.slime_v032.launcher import hook_modules
+    try:
+        modules = hook_modules(
+            config["training"]["backend_contract"], backend=config["execution"]["backend"],
+            algorithm=config["algorithm"]["name"] if math_only else "grpo",
+            process_reward="process_reward" in config,
+        )
+    except ValueError as exc:
+        checks.append({"service": "training backend hook", "ok": False, "detail": str(exc)})
+    else:
         for hook_name, module_name in modules.items():
             try:
                 importlib.import_module(module_name)

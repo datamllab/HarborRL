@@ -8,6 +8,7 @@ from harborrl.config import ROOT
 from harborrl.config.native import FIELDS, OPTIONAL
 from harborrl.deployment import schema
 from harborrl.math_registry import MATH_REGISTRY
+from harborrl.tasks.external_providers import discover_providers
 
 from .presets import PRESETS
 
@@ -27,6 +28,7 @@ TRAINING_FIELDS = {
     "consistency.worst_tokens": ("integer", "Maximum diagnostic tokens, zero through 32"),
     "execution.backend": ("string", "Task execution backend; currently harbor_job"),
     "tasks.catalog": ("path", "Existing JSON/JSONL Harbor task lock; resolved on the controller"),
+    "tasks.ids": ("array", "Distinct task IDs selected in catalog order; omit to select all"),
     "harness.name": ("string", "Registered agent harness; currently claude_code"),
     "harness.profile": ("path", "Pinned harness profile JSON on the controller"),
     "harbor.python": ("path", "Runner interpreter on the local runner or SSH worker"),
@@ -47,6 +49,8 @@ TRAINING_FIELDS = {
     "training.learning_rate": ("number", "Positive finite learning rate"),
     "training.seed": ("number_or_null", "Sampling seed shared by every group; null keeps sampling nondeterministic"),
     "training.export_hf": ("boolean", "Also export an HF checkpoint next to the training checkpoints"),
+    "training.strict_update_check": ("boolean", "Verify sampled native GRPO updates on every rank and read back the final engines"),
+    "training.final_pool_readback": ("boolean", "Read and verify every managed engine after the last sync"),
     "training.resume": ("path_or_null", "Checkpoint directory to resume; rollout count remains the total target"),
     "training.max_tokens_per_gpu": ("integer", "Maximum actor token budget per GPU"),
     "training.max_ckpt_keep": ("integer", "Complete checkpoints retained after a new checkpoint is saved"),
@@ -55,10 +59,13 @@ TRAINING_FIELDS = {
     "sampling.group_size": ("integer", "Samples per prompt, at least two for GRPO"),
     "sampling.groups_per_batch": ("integer", "Positive number of complete groups per batch"),
     "sampling.max_attempts": ("integer", "Bounded invalid-attempt retries; not low-reward retries"),
+    "sampling.dynamic_sampling_max_extra_groups": ("integer", "Bounded extra complete groups for zero-variance GRPO rewards; zero disables"),
     "sampling.max_tokens": ("integer", "Positive response limit below max_context"),
     "sampling.max_context": ("integer", "Total context token limit"),
     "deployment.layout": ("string", "split or colocate; controls actor/serving GPU allocation"),
     "deployment.num_gpus": ("integer", "Total positive GPU budget, not a memory-fit guarantee"),
+    "deployment.num_nodes": ("integer", "One, two or four GPU nodes. Multiple nodes require colocate. Four requires 8 GPUs per node and TP4"),
+    "deployment.gpus_per_node": ("integer", "GPUs on each node. Multiply by num_nodes for num_gpus"),
     "deployment.actor_gpus": ("integer", "Actor GPU count; must be divisible by actor TP"),
     "deployment.rollout_gpus": ("integer", "Serving GPU count; must be divisible by engine TP"),
     "deployment.actor_tensor_parallel_size": ("integer", "Positive actor tensor-parallel size"),
@@ -100,7 +107,7 @@ DEPLOYMENT_FIELDS = {
     "ssh": ("object", "SSH specification; GPU local transport requires null"),
     "train_python": ("path", "Absolute interpreter path on the GPU target"),
     "environment_file": ("path_or_null", "Controlled JSON environment file on the GPU target"),
-    "expected_gpus": ("integer", "Expected target GPU inventory, at least the requested budget"),
+    "expected_gpus": ("integer", "Expected GPU inventory on the driver host"),
     "run_root": ("path", "Absolute shared run root visible to all participating roles"),
     "manager_writable": ("boolean", "Declared shared-root access; verified by doctor"),
     "gpu_writable": ("boolean", "Declared GPU shared-root access; verified by doctor"),
@@ -162,6 +169,7 @@ def build_catalog():
         "models": [_describe(s, ("preset_prefix", "serving_backend", "tool_protocol", "gateway_protocols", "training_backend_contracts")) for s in registry.models.items()],
         "algorithms": [_describe(s, ("training_backend_contracts", "minimum_group_size", "requires_audited_raw_logprobs", "reduction")) for s in registry.algorithms.items()],
         "task_providers": [_describe(s, ("execution_backends", "task_format")) for s in registry.tasks.items()],
+        "external_providers": discover_providers(),
         "harnesses": [_describe(s, ("request_protocol", "tool_protocol", "harbor_versions")) for s in registry.harnesses.items()],
         "datasets": datasets, "deployment_presets": deepcopy(list(PRESETS)),
         "fields": {"training": training, "deployment": deployment},

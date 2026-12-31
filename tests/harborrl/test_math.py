@@ -53,9 +53,6 @@ def test_verifier_version_is_locked_in_task_import(tmp_path):
         verify("2", "2", "unknown")
 
 
-math_verify = pytest.importorskip("math_verify", reason="math_latex_v1 cases need math_verify")
-
-
 @pytest.mark.parametrize("response,reference,status", [
     (r"The sum is $\frac{1}{2}$", r"\frac{1}{2}", "correct"),
     (r"so the answer is 0.5", r"\frac{1}{2}", "correct"),
@@ -67,6 +64,7 @@ math_verify = pytest.importorskip("math_verify", reason="math_latex_v1 cases nee
     ("x" * 20000, "5", "unsupported"),
 ])
 def test_math_latex_verifier(response, reference, status):
+    pytest.importorskip("math_verify", reason="math_latex_v1 cases need math_verify")
     result = verify(response, reference, "math_latex_v1")
     assert result["status"] == status
     assert result["verifier"] == "math_latex_v1"

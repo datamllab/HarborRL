@@ -75,7 +75,7 @@ def test_schema2_launch_plan_and_strict_override(tmp_path, capsys):
     runner = tmp_path / "venv" / "python"
     runner.parent.mkdir()
     runner.symlink_to("/opt/absolute-base/python")
-    path.write_text(path.read_text().replace("/opt/harbor/bin/python", str(runner)))
+    path.write_text(path.read_text().replace(json.dumps("/opt/harbor/bin/python"), json.dumps(str(runner))))
     assert load_config(path)["harbor"]["python"] == str(runner)
 
     plan = launch_plan(load_config(path))
@@ -193,6 +193,7 @@ def test_cli_command_mode_selects_experiment_dimensions(tmp_path, capsys, monkey
     assert positional_plan["config"]["schema_version"] == 2
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='The launcher dry run requires POSIX Bash')
 @pytest.mark.parametrize('overrides, expected_lr', [
     ([], '0.0001'),
     (['training.learning_rate=0.000025'], '2.5e-05'),
@@ -279,7 +280,8 @@ def test_native_shell_dry_run_uses_official_v032_hooks(tmp_path, overrides, expe
     assert "--no-save-optim" not in command
     assert "--load /model" in command
     assert command.count(" --load ") == 1
-    assert "--num-steps-per-rollout 2" in command
+    assert arguments.count("--num-steps-per-rollout") == 1
+    assert arguments[arguments.index("--num-steps-per-rollout") + 1] == "1"
     assert "--use-kl-loss" not in command
     assert "harborrl.rollout.entrypoint.generate" not in command
 
@@ -460,15 +462,20 @@ def test_native_dispatch_passes_materialized_prompt_data(tmp_path, monkeypatch):
     workers_output = tmp_path / "workers-env"
     gateway_output = tmp_path / "gateway-env"
     backend_output = tmp_path / "backend-env"
+    record_env = """
+import os
+import sys
+from pathlib import Path
+
+keys = ('ROLLOUT_PROMPT_DATA', 'PATH', 'HARBORRL_NATIVE_RUNNER_WORKERS', 'HARBORRL_NATIVE_GATEWAY_HOST')
+values = [os.environ[key] for key in keys]
+values.append(':'.join(os.environ[key] for key in ('SLIME_DIR', 'MEGATRON_DIR', 'SGLANG_IMAGE')))
+for path, value in zip(sys.argv[1:], values, strict=True):
+    Path(path).write_text(value)
+"""
     plan["training_command"] = [
-        "bash", "-c",
-        (
-            f"printf %s \"$ROLLOUT_PROMPT_DATA\" > {output}; "
-            f"printf %s \"$PATH\" > {path_output}; "
-            f"printf %s \"$HARBORRL_NATIVE_RUNNER_WORKERS\" > {workers_output}; "
-            f"printf %s \"$HARBORRL_NATIVE_GATEWAY_HOST\" > {gateway_output}; "
-            f"printf %s \"$SLIME_DIR:$MEGATRON_DIR:$SGLANG_IMAGE\" > {backend_output}"
-        ),
+        sys.executable, "-I", "-B", "-c", record_env, str(output), str(path_output),
+        str(workers_output), str(gateway_output), str(backend_output),
     ]
     monkeypatch.setenv("SLIME_DIR", "/opt/slime-v0.3.2")
     monkeypatch.setenv("MEGATRON_DIR", "/opt/megatron")

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harborrl-orders-provider"
+version = "0.1.0"
+description = "Create native HarborRL locks from local order tasks"
+requires-python = ">=3.10"
+dependencies = ["harborrl"]
+
+[project.entry-points."harborrl.task_providers.v1"]
+orders = "harborrl_orders_provider.__main__:main"
+
+[project.scripts]
+harborrl-orders = "harborrl_orders_provider.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["harborrl_orders_provider"]

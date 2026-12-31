@@ -1,22 +1,18 @@
-"""Run upstream Slime with explicitly configured Hub environment on Ray workers."""
+"""Run upstream Slime with the job's rollout environment on Ray workers."""
 import os
 import runpy
 import sys
 from pathlib import Path
 
-
-def rollout_environment(environ):
-    return {key: value for key, value in environ.items()
-            if key.startswith('HARBORRL_') or key in {
-                'RUN_DIR', 'RUN_ID', 'MODEL_TAG', 'MODEL_ARGS_FILE',
-                'ROLLOUT_MAX_RESPONSE_LEN', 'ROLLOUT_MAX_CONTEXT_LEN', 'PYTHONPATH'}}
+from harborrl.platform.ray_cluster import initialize_ray, rollout_environment
 
 
 def main():
-    import ray
-
-    if not ray.is_initialized():
-        ray.init(runtime_env={'env_vars': rollout_environment(os.environ)})
+    if os.environ.get('NUM_NODES') == '4':
+        # The verified membership must travel with the actual Slime args.
+        from harborrl.platform.profile_train import main as driver
+        return driver()
+    initialize_ray(rollout_environment(os.environ))
     entry = Path(os.environ['SLIME_DIR']) / 'train.py'
     sys.argv[0] = str(entry)
     runpy.run_path(str(entry), run_name='__main__')

@@ -6,7 +6,7 @@ import yaml
 
 from harborrl.consistency.config import DEFAULTS as CONSISTENCY_DEFAULTS
 from harborrl.consistency.config import validate as validate_consistency
-from harborrl.trajectories.native import finite
+from harborrl.trajectories.native import finite, read_json
 
 CONTRACT = "transformers-math-onpolicy-v1"
 METHODS = ("reinforce", "prm", "opd", "prm_opd")
@@ -37,8 +37,10 @@ def merge(base, override, prefix=""):
     return result
 
 
-def validate(raw, path, *, allow_synthetic=False):
+def validate(raw, path, *, allow_synthetic=False, overrides=None):
     config = merge(DEFAULTS, raw)
+    if overrides:
+        config = merge(config, overrides)
     config['consistency'] = validate_consistency(config['consistency'])
     if type(config["schema_version"]) is not int or config["schema_version"] != 1 or config["backend_contract"] != CONTRACT:
         raise ValueError("distill requires schema 1 / transformers-math-onpolicy-v1")
@@ -104,5 +106,8 @@ def validate(raw, path, *, allow_synthetic=False):
     return config
 
 
-def load(path, *, allow_synthetic=False):
-    return validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")), path, allow_synthetic=allow_synthetic)
+def load(path, *, allow_synthetic=False, overrides=None):
+    path = Path(path)
+    # Published JSON may use exponent notation that PyYAML interprets as text.
+    raw = read_json(path) if path.suffix.lower() == ".json" else yaml.safe_load(path.read_text(encoding="utf-8"))
+    return validate(raw, path, allow_synthetic=allow_synthetic, overrides=overrides)

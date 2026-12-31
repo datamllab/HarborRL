@@ -28,14 +28,25 @@ def _check_options(value):
 
 def load_sandbox(path):
     path = Path(path)
-    cfg = yaml.safe_load(path.read_text())
+    return validate_sandbox(yaml.safe_load(path.read_text()), base=path.parent)
+
+
+def validate_sandbox(cfg, *, base=None):
+    """Worker JSON must already have absolute deployment paths."""
+    def deployment_path(value):
+        if base is None and not Path(value).is_absolute():
+            raise ValueError('absolute sandbox deployment paths required')
+        return str(((base or Path()) / value).resolve())
+
     required = {'domain', 'credential_file', 'bindings'}
     defaults = {'protocol': 'https', 'use_server_proxy': True,
                 'request_timeout_s': 60, 'create_timeout_s': 600, 'lifecycle_minutes': 120,
                 'cleanup_timeout_s': 120, 'max_live_instances': 2, 'startup_concurrency': 1,
                 'adapter': 'harborrl.rollout.harbor_job.environments.opensandbox:ManagedOpenSandboxEnvironment',
                 'options': {}, 'installation': None}
-    if not isinstance(cfg, dict) or not required <= set(cfg) or set(cfg) - required - defaults.keys():
+    # Keep existing runtime digests stable when the deployment omits either switch.
+    switches = {'overlap_binary_checksum', 'overlap_lifecycle_fsync', 'batch_log_types'}
+    if not isinstance(cfg, dict) or not required <= set(cfg) or set(cfg) - required - defaults.keys() - switches:
         raise ValueError('invalid sandbox configuration fields')
     cfg = {**defaults, **copy.deepcopy(cfg)}
     url = urlsplit(cfg['domain'])
@@ -53,7 +64,7 @@ def load_sandbox(path):
         raise ValueError('sandbox adapter must be module:Class')
     if not isinstance(cfg['credential_file'], str) or not cfg['credential_file']:
         raise ValueError('sandbox credential_file required')
-    cfg['credential_file'] = str((path.parent / cfg['credential_file']).resolve())
+    cfg['credential_file'] = deployment_path(cfg['credential_file'])
     bindings = cfg['bindings']
     if not isinstance(bindings, list) or not bindings:
         raise ValueError('sandbox image bindings required')
@@ -79,17 +90,30 @@ def load_sandbox(path):
                 raise ValueError('duplicate sandbox task digest binding')
             task_digests.update(digests)
         images.add(binding['image'])
+    for switch in ('overlap_lifecycle_fsync', 'batch_log_types'):
+        if type(cfg.get(switch, False)) is not bool:
+            raise ValueError(f'{switch} must be boolean')
     install = cfg['installation']
+    overlap = cfg.get('overlap_binary_checksum', False)
+    if type(overlap) is not bool or (overlap and install is None):
+        raise ValueError('overlap_binary_checksum must be boolean and requires offline installation when enabled')
     if install is None:
         return cfg
-    if not isinstance(install, dict) or set(install) != {'mode', 'version', 'binary', 'sha256'}:
+    if not isinstance(install, dict) or set(install) - {'batch_install'} != {'mode', 'version', 'binary', 'sha256'}:
         raise ValueError('installation requires mode, version, binary, sha256')
-    if (install['mode'] != 'offline_binary' or not isinstance(install['version'], str)
+    if (install['mode'] not in ('offline_binary', 'image_binary') or not isinstance(install['version'], str)
+            or type(install.get('batch_install', False)) is not bool
             or not re.fullmatch(r'\d+\.\d+\.\d+', install['version'])
             or not isinstance(install['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', install['sha256'])
             or not isinstance(install['binary'], str) or not install['binary']):
         raise ValueError('invalid pinned offline binary installation')
-    install['binary'] = str((path.parent / install['binary']).resolve())
+    if install['mode'] == 'image_binary':
+        from harborrl.harnesses.agent_install import checked_path
+        checked_path(install['binary'], image=True)
+        if overlap or 'batch_install' in install:
+            raise ValueError('overlap_binary_checksum and batch_install require offline_binary')
+    else:
+        install['binary'] = deployment_path(install['binary'])
     return cfg
 
 

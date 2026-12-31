@@ -6,7 +6,8 @@ from harborrl.trajectories.native import canonical_sampling, finite
 
 
 class ProtocolError(ValueError):
-    pass
+    # Preserve the public error type used in strict rejection receipts and seals.
+    verbatim_reason = None
 
 
 def unavailable_tool_error(name):
@@ -144,6 +145,41 @@ def convert(payload, *, model, max_output_tokens=8192, count_only=False):
         "max_new_tokens": max_tokens, "stop": stop})}
 
 
+def _finite_number(value):
+    number = float(value)
+    if not finite(number):
+        raise ValueError("nonfinite tool argument")
+    return number
+
+
+def _isolated_tool_object(body):
+    """Conservative envelope check after a JSON syntax error, never a repair."""
+    if (not body.startswith("{") or "<" in body or "NaN" in body or "Infinity" in body
+            or re.search(r"}\s*{", body)):
+        return False
+    # Reject incomplete strings/containers and adjacent actions, including those
+    # after the first syntax error where the JSON decoder stopped looking.
+    stack = []
+    quoted = escaped = False
+    for index, char in enumerate(body):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+        elif char in "}]":
+            if not stack or stack.pop() != char or (not stack and index != len(body) - 1):
+                return False
+    return not quoted and not stack and all(
+        finite(float(value)) for value in re.findall(r"(?<![0-9])[0-9]+(?:[.][0-9]+)?[Ee][+-]?[0-9]+", body))
+
+
 def parse_qwen_output(text, *, response_id, tools, allow_unknown_tools=False):
     """Deterministic Qwen tool markers; malformed model output is never repaired."""
     if "<think>" in text or "</think>" in text:
@@ -164,7 +200,12 @@ def parse_qwen_output(text, *, response_id, tools, allow_unknown_tools=False):
         if text[offset:match.start()]:
             blocks.append({"type": "text", "text": text[offset:match.start()]})
         try:
-            call = json.loads(match[1], parse_constant=lambda value: (_ for _ in ()).throw(ValueError("nonfinite tool argument")))
+            call = json.loads(match[1], parse_constant=_finite_number, parse_float=_finite_number)
+        except json.JSONDecodeError as exc:
+            error = ProtocolError("invalid generated tool JSON")
+            if len(matches) == 1 and not remainder.strip() and _isolated_tool_object(match[1]):
+                error.verbatim_reason = "qwen_tool_json_syntax"
+            raise error from exc
         except ValueError as exc:
             raise ProtocolError("invalid generated tool JSON") from exc
         keys(call, ("name", "arguments"), "generated tool")

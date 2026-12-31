@@ -95,7 +95,13 @@ def main(argv=None):
         command = commands.add_parser(name)
         command.add_argument("config")
         command.add_argument("--allow-synthetic", action="store_true")
+        command.add_argument("--tasks", type=Path, help="Canonical tasks JSONL, relative to the working directory")
+        command.add_argument("--device", choices=("cpu", "cuda"))
         if name == "train":
+            command.add_argument("--student-checkpoint", type=Path, help="Trusted local hf_local student directory")
+            command.add_argument("--teacher-checkpoint", type=Path, help="Trusted local hf_local teacher directory")
+            command.add_argument("--out-dir", type=Path, help="New run directory")
+            command.add_argument("--steps", type=int, help="Total training steps, including resumed steps")
             command.add_argument("--dry-run", action="store_true")
             command.add_argument("--resume", help="Trusted checkpoint; use a new output directory")
         else:
@@ -106,7 +112,20 @@ def main(argv=None):
         if args.command == "import":
             print(json.dumps(import_samples(args.tasks, args.samples, args.out_dir), indent=2))
             return 0
-        config = load(args.config, allow_synthetic=args.allow_synthetic)
+        overrides = {}
+        if args.tasks is not None:
+            overrides["tasks"] = {"path": str(args.tasks.expanduser().resolve())}
+        if args.device is not None:
+            overrides["deployment"] = {"device": args.device}
+        if args.command == "train":
+            for role, checkpoint in (("student", args.student_checkpoint), ("teacher", args.teacher_checkpoint)):
+                if checkpoint is not None:
+                    overrides[role] = {"kind": "hf_local", "checkpoint": str(checkpoint.expanduser().resolve())}
+            if args.out_dir is not None:
+                overrides["output"] = {"directory": str(args.out_dir.expanduser().resolve())}
+            if args.steps is not None:
+                overrides["training"] = {"steps": args.steps}
+        config = load(args.config, allow_synthetic=args.allow_synthetic, overrides=overrides)
         if args.command == "evaluate":
             from .runner import evaluate
             result = evaluate(config, args.checkpoint)

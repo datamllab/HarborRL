@@ -13,8 +13,9 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from harborrl.config.gpu import local_gpus
 from harborrl.deployment import remote
-from harborrl.deployment.schema import destination
+from harborrl.deployment.schema import destination, training_conflicts
 
 
 def _check(role, machine, name, ok, detail="", hint=None, duration_ms=None):
@@ -104,7 +105,11 @@ def _local_runner():
     return run, test
 
 
-def gpu_checks(plan, deployment):
+def gpu_indices(stdout):
+    return sorted({line.strip() for line in stdout.splitlines() if line.strip().isdigit()})
+
+
+def gpu_checks(plan, deployment, *, hub_worker=False):
     """Probes that need a live GPU machine; the dispatcher reruns them.
 
     Plan-time preflight cannot probe a machine that provisioning has not
@@ -115,6 +120,9 @@ def gpu_checks(plan, deployment):
     config = plan["config"]
     machine = gpu["id"]
     checks = []
+    if gpu['transport'] == 'http_pull' and not hub_worker:
+        return [_check('gpu_target', machine, 'gpu_target.assignment', False,
+                       'http_pull GPU probes require an assigned Hub worker')]
     if gpu["transport"] == "ssh" and gpu.get("ssh") is None:
         # A provisioned target has no machine until the dispatch obtains one:
         # probing here would test nothing, and a green check would be a lie.
@@ -178,13 +186,20 @@ def gpu_checks(plan, deployment):
 
     started = time.monotonic()
     gpu_list = execute("nvidia-smi --query-gpu=index --format=csv,noheader")
-    visible = len([line for line in gpu_list.stdout.splitlines() if line.strip()])
-    checks.append(_check(
+    devices = gpu_indices(gpu_list.stdout)
+    topology = config["deployment"]
+    required = local_gpus(topology)
+    field = "gpus_per_node" if "gpus_per_node" in topology else "num_gpus"
+    inventory = _check(
         "gpu_target", machine, "gpu_target.expected_gpus",
-        gpu_list.returncode == 0 and visible >= gpu["expected_gpus"],
-        f"{visible} visible GPUs (returncode {gpu_list.returncode})",
+        gpu_list.returncode == 0 and len(devices) >= gpu["expected_gpus"] >= required,
+        f"{len(devices)} visible GPUs (returncode {gpu_list.returncode}), "
+        f"gpu_target.expected_gpus={gpu['expected_gpus']}, deployment.{field}={required}",
         hint="check CUDA visibility and the GPU allocation before training",
-        duration_ms=(time.monotonic() - started) * 1000))
+        duration_ms=(time.monotonic() - started) * 1000)
+    if gpu['transport'] != 'ssh':
+        inventory['gpu_indices'] = devices
+    checks.append(inventory)
     return checks
 
 
@@ -304,14 +319,18 @@ def _control_loop_checks(deployment):
     return checks
 
 
-def preflight(plan, deployment, *, live=True):
+def preflight(plan, deployment, *, live=True, hub_worker=False):
     """Run every deployment layer; remote probes are skipped when live=False."""
+    conflicts = [_check("deployment", deployment["manager"]["id"], path, False, message)
+                 for path, message in training_conflicts(plan["config"], deployment)]
+    if conflicts:
+        return conflicts
     if not live:
         return [_check("deployment", deployment["manager"]["id"], "deployment.config",
                        True, "dry-run: parsed and validated, remote probes skipped")]
     checks = []
     checks.extend(_manager_checks(deployment))
-    checks.extend(gpu_checks(plan, deployment))
+    checks.extend(gpu_checks(plan, deployment, hub_worker=hub_worker))
     if deployment["rollout"]["provider"] == "ssh_docker":
         checks.extend(_worker_checks(plan, deployment))
     checks.extend(_control_loop_checks(deployment))

@@ -1,6 +1,21 @@
 """Run-wide device, scheduler and clock observations, including unscoped workers."""
+import math
 from bisect import bisect_left
 from collections import defaultdict
+
+
+def reference_time(references, host, timestamp):
+    stamps, points = references.get(host, ([], []))
+    i = bisect_left(stamps, timestamp)
+    near = points[max(0, i - 1):i + 1]
+    if near:
+        point = min(near, key=lambda p: abs(p['anchor_monotonic_sec'] - timestamp))
+        delta = timestamp - point['anchor_monotonic_sec']
+        if (abs(delta) <= 90 and 'reference_minus_local_sec' in point and 'missing_reason' not in point
+                and point.get('clock') == 'chrony_ntp'):
+            corrected = point['local_unix_sec'] + point['reference_minus_local_sec'] + delta
+            return corrected if math.isfinite(corrected) else None
+    return None
 
 
 class ContinuousSummary:
@@ -21,6 +36,12 @@ class ContinuousSummary:
         if 'clock_mapping' in event:
             self.anchors[proc['session']] = {'worker': host, 'session': proc['session'], **event['clock_mapping']}
         if stage == 'clock.reference':
+            for key in ('anchor_monotonic_sec', 'local_unix_sec', 'reference_minus_local_sec'):
+                if (key in attrs or key == 'anchor_monotonic_sec') and (
+                        type(attrs.get(key)) not in (int, float) or not math.isfinite(attrs[key])):
+                    raise ValueError('invalid clock reference')
+            if 'reference_minus_local_sec' in attrs and 'local_unix_sec' not in attrs:
+                raise ValueError('missing local clock reference')
             self.clocks[host].append({'worker': host, 'session': proc['session'], **attrs})
         if stage == 'resource.gpu_process':
             key = (host, proc['role'], attrs['gpu_index'])
@@ -40,22 +61,20 @@ class ContinuousSummary:
             key = (host, proc['role'], attrs.get('gpu_index'), attrs.get('capability', stage), attrs['missing_reason'])
             self.missing[key] = {'worker': host, 'role': proc['role'], **attrs}
 
-    def summary(self, full=True):
-        # Repeated live publication keeps the full raw timeline in the journals.
+    def references(self):
         references = {}
         for host, points in self.clocks.items():
             ordered = sorted(points, key=lambda p: p['anchor_monotonic_sec'])
             references[host] = ([p['anchor_monotonic_sec'] for p in ordered], ordered)
+        return references
+
+    def summary(self, full=True, references=None):
+        # Repeated live publication keeps the full raw timeline in the journals.
+        if references is None:
+            references = self.references()
         queue = []
         for row in self.queue if full else self.queue[-1:]:
-            stamps, points = references.get(row['worker'], ([], []))
-            t = row['monotonic_sec']
-            i = bisect_left(stamps, t)
-            near = points[max(0, i - 1):i + 1]
-            point = min(near, key=lambda p: abs(p['anchor_monotonic_sec'] - t)) if near else None
-            unified = None
-            if point and abs(t - point['anchor_monotonic_sec']) <= 90 and 'reference_minus_local_sec' in point:
-                unified = point['local_unix_sec'] + point['reference_minus_local_sec'] + (t - point['anchor_monotonic_sec'])
+            unified = reference_time(references, row['worker'], row['monotonic_sec'])
             queue.append({**row, 'reference_unix_sec': unified})
         return {'gpu_busy_by_role': list(self.gpu.values()),
                 'gpu_missing_reason': None if any(r['covered_process_sec'] for r in self.gpu.values()) else 'no_covered_pid_samples',

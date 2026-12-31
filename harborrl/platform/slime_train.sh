@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Native-only HarborRL training launcher for the official Slime v0.3.2 backend.
+# HarborRL native and text_math launcher for the official Slime v0.3.2 backend.
 #
 # Required environment (normally provided by `harborrl train --config ...`):
 #   SLIME_DIR, ROLLOUT_PROMPT_DATA, HF_CKPT, REF_LOAD, MODEL_ARGS_FILE,
 #   RUN_DIR, CKPT_ROOT, NUM_GPUS, ACTOR_GPUS, ROLLOUT_GPUS, TP_SIZE,
 #   ROLLOUT_NUM_GPUS_PER_ENGINE, HARBORRL_GPU_LAYOUT,
 #   HARBORRL_NATIVE_SLIME_CONTRACT
+# Explicit topology: NUM_NODES and GPUS_PER_NODE. Keep all three GPU totals.
+# A live multi-node driver additionally requires RAY_ADDRESS in the job environment.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -13,34 +15,33 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 die() { echo "[ERROR] $*" >&2; exit 1; }
 
 : "${SLIME_DIR:?SLIME_DIR must point to the official Slime v0.3.2 checkout}"
-[[ "${HARBORRL_NATIVE_SLIME_CONTRACT:-}" == "slime-v032" ]] \
-  || die "HARBORRL_NATIVE_SLIME_CONTRACT must be slime-v032"
+TRAIN_PYTHON="${TRAIN_PYTHON:-python3}"
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+mapfile -d '' -t CUSTOM_ARGS < <("${TRAIN_PYTHON}" -m harborrl.backends.slime_v032.launcher)
+# mapfile does not propagate the exit status of the producer.
+wait "$!" || die "Failed to resolve Slime hooks"
+((${#CUSTOM_ARGS[@]})) || die "Missing Slime hook arguments"
 SLIME_DIR="$(cd "${SLIME_DIR}" && pwd)"
 [ -f "${SLIME_DIR}/train.py" ] || die "Slime entrypoint not found: ${SLIME_DIR}/train.py"
 
 MODEL_ARGS_FILE="${MODEL_ARGS_FILE:-qwen3-8B}"
 MODEL_ARGS_PATH="${SLIME_DIR}/scripts/models/${MODEL_ARGS_FILE}.sh"
 [ -f "${MODEL_ARGS_PATH}" ] || die "MODEL_ARGS_FILE=${MODEL_ARGS_FILE} not found at ${MODEL_ARGS_PATH}"
+[[ "${NUM_NODES+x}" == "${GPUS_PER_NODE+x}" ]] || die "Set NUM_NODES and GPUS_PER_NODE together"
+NUM_NODES="${NUM_NODES-1}"
+GPUS_PER_NODE="${GPUS_PER_NODE-${NUM_GPUS-}}"
+# Check before shell arithmetic and keep the model preset from changing placement.
+for name in NUM_GPUS ACTOR_GPUS ROLLOUT_GPUS TP_SIZE ROLLOUT_NUM_GPUS_PER_ENGINE NUM_NODES GPUS_PER_NODE; do
+  [[ "${!name-}" =~ ^[1-9][0-9]*$ ]] || die "${name} must be a positive integer"
+  readonly "${name}"
+done
+readonly HARBORRL_GPU_LAYOUT HARBORRL_EXECUTION_BACKEND HARBORRL_NATIVE_SLIME_CONTRACT RAY_ADDRESS DRY_RUN
+readonly RAY_AUTH_MODE HOME RAY_TMPDIR SLIME_HOST_IP HARBORRL_FINAL_POOL_READBACK HARBORRL_STRICT_UPDATE_CHECK
+for name in HARBORRL_FINAL_POOL_READBACK HARBORRL_STRICT_UPDATE_CHECK; do
+  [[ "${!name-0}" =~ ^[01]$ ]] || die "${name} must be 0 or 1"
+done
 # shellcheck disable=SC1090
 source "${MODEL_ARGS_PATH}"
-
-NUM_GPUS="${NUM_GPUS:?NUM_GPUS required}"
-ACTOR_GPUS="${ACTOR_GPUS:?ACTOR_GPUS required}"
-ROLLOUT_GPUS="${ROLLOUT_GPUS:?ROLLOUT_GPUS required}"
-TP_SIZE="${TP_SIZE:?TP_SIZE required}"
-ROLLOUT_NUM_GPUS_PER_ENGINE="${ROLLOUT_NUM_GPUS_PER_ENGINE:?ROLLOUT_NUM_GPUS_PER_ENGINE required}"
-for value in "${NUM_GPUS}" "${ACTOR_GPUS}" "${ROLLOUT_GPUS}" "${TP_SIZE}" "${ROLLOUT_NUM_GPUS_PER_ENGINE}"; do
-  [[ "${value}" =~ ^[1-9][0-9]*$ ]] || die "GPU counts must be positive integers: ${value}"
-done
-(( ACTOR_GPUS % TP_SIZE == 0 )) || die "ACTOR_GPUS must be divisible by TP_SIZE"
-(( ROLLOUT_GPUS % ROLLOUT_NUM_GPUS_PER_ENGINE == 0 )) || die "ROLLOUT_GPUS must be divisible by ROLLOUT_NUM_GPUS_PER_ENGINE"
-if [[ "${HARBORRL_GPU_LAYOUT:-split}" == "split" ]]; then
-  (( ACTOR_GPUS + ROLLOUT_GPUS <= NUM_GPUS )) || die "split layout exceeds the GPU budget"
-elif [[ "${HARBORRL_GPU_LAYOUT:-split}" == "colocate" ]]; then
-  (( ACTOR_GPUS == ROLLOUT_GPUS && ROLLOUT_GPUS == NUM_GPUS )) || die "colocate requires equal actor/rollout/total GPUs"
-else
-  die "unknown HARBORRL_GPU_LAYOUT: ${HARBORRL_GPU_LAYOUT}"
-fi
 
 RUN_DIR="${RUN_DIR:?RUN_DIR required}"
 CKPT_ROOT="${CKPT_ROOT:-${RUN_DIR}/checkpoints}"
@@ -86,7 +87,6 @@ DATA_ARGS=(
   --rollout-max-response-len "${ROLLOUT_MAX_RESPONSE_LEN}"
   --rollout-max-context-len "${ROLLOUT_MAX_CONTEXT_LEN}"
   --rollout-temperature 1
-  --num-steps-per-rollout "${N_SAMPLES}"
   --balance-data
   --rollout-generation-max-retries 0
   --rollout-generation-retry-initial-backoff 60
@@ -116,9 +116,9 @@ OPT_ARGS=(
 )
 
 PARALLEL_ARGS=(
-  --actor-num-nodes 1
-  --num-gpus-per-node "${NUM_GPUS}"
-  --actor-num-gpus-per-node "${ACTOR_GPUS}"
+  --actor-num-nodes "${NUM_NODES}"
+  --num-gpus-per-node "${GPUS_PER_NODE}"
+  --actor-num-gpus-per-node "$(( ACTOR_GPUS / NUM_NODES ))"
   --rollout-num-gpus "${ROLLOUT_GPUS}"
   --tensor-model-parallel-size "${TP_SIZE}"
   --sequence-parallel
@@ -145,14 +145,10 @@ PARALLEL_ARGS=(
   --no-gradient-accumulation-fusion
 )
 
-CUSTOM_ARGS=(
-  --rollout-function-path harborrl.backends.slime_v032.rollout.generate_rollout
-  --custom-convert-samples-to-train-data-path harborrl.backends.slime_v032.converter.convert_samples_to_train_data
-  --custom-advantage-function-path harborrl.backends.slime_v032.advantage.compute_advantages_and_returns
-  --loss-type custom_loss
-  --custom-loss-function-path harborrl.backends.slime_v032.loss.loss_function
-  --rollout-data-postprocess-path harborrl.backends.slime_v032.postprocess.rollout_data_postprocess
-)
+if [[ "${HARBORRL_GPU_LAYOUT:-split}" == "colocate" ]]; then
+  PARALLEL_ARGS+=(--colocate)
+fi
+
 TRAINING_SEED="${HARBORRL_TRAINING_SEED:-${HARBORRL_MATH_SEED:-}}"
 if [[ -n "${TRAINING_SEED}" ]]; then
   [[ "${TRAINING_SEED}" =~ ^[0-9]+$ && ${#TRAINING_SEED} -le 10 ]] || die "training seed must be an integer in 0..2147483647"
@@ -161,36 +157,21 @@ if [[ -n "${TRAINING_SEED}" ]]; then
               --sglang-enable-deterministic-inference)
 fi
 if [[ "${HARBORRL_EXECUTION_BACKEND:-harbor_job}" == "text_math" ]]; then
-  ADVANTAGE_MODULE=harborrl.backends.slime_v032.advantage
-  LOSS_MODULE=harborrl.backends.slime_v032.loss
+  DATA_ARGS+=(--num-steps-per-rollout "${N_SAMPLES}")
   case "${HARBORRL_MATH_ALGORITHM:-grpo}" in
-    grpo) ;;
     dapo)
       : "${HARBORRL_DAPO:?DAPO requires explicit settings}"
-      LOSS_MODULE=harborrl.backends.slime_v032.dapo
-      mapfile -t DAPO_CLIP < <("${TRAIN_PYTHON:-python3}" -c \
+      mapfile -t DAPO_CLIP < <("${TRAIN_PYTHON}" -c \
         'import json,os; c=json.loads(os.environ["HARBORRL_DAPO"]); print(c["clip_low"]); print(c["clip_high"])')
       OPT_ARGS+=(--calculate-per-token-loss --eps-clip "${DAPO_CLIP[0]}" --eps-clip-high "${DAPO_CLIP[1]}")
       ;;
     opd)
       : "${HARBORRL_OPD_TEACHER:?OPD requires a frozen teacher manifest}"
-      ADVANTAGE_MODULE=harborrl.backends.slime_v032.opd
-      LOSS_MODULE=harborrl.backends.slime_v032.opd
       ;;
-    *) die "Unsupported math algorithm: ${HARBORRL_MATH_ALGORITHM}" ;;
   esac
-  if [[ -n "${HARBORRL_PROCESS_REWARD:-}" ]]; then
-    [[ "${HARBORRL_MATH_ALGORITHM:-grpo}" == "grpo" ]] || die "PRM currently requires GRPO"
-    ADVANTAGE_MODULE=harborrl.backends.slime_v032.prm
-  fi
-  CUSTOM_ARGS=(
-    --rollout-function-path harborrl.backends.slime_v032.math_rollout.generate_rollout
-    --custom-convert-samples-to-train-data-path harborrl.backends.slime_v032.math_rollout.convert_samples_to_train_data
-    --custom-advantage-function-path "${ADVANTAGE_MODULE}.compute_advantages_and_returns"
-    --loss-type custom_loss
-    --custom-loss-function-path "${LOSS_MODULE}.loss_function"
-    --rollout-data-postprocess-path harborrl.backends.slime_v032.postprocess.rollout_data_postprocess
-  )
+else
+  # One update over all trajectories from all prompts in the rollout batch.
+  DATA_ARGS+=(--num-steps-per-rollout 1)
 fi
 if [[ -f "${RUN_DIR}/config/rollout_config.yaml" ]]; then
   CUSTOM_ARGS+=(--custom-config-path "${RUN_DIR}/config/rollout_config.yaml")
@@ -206,14 +187,13 @@ TRAIN_ARGS=(
 )
 
 export CUDA_DEVICE_MAX_CONNECTIONS=1
-TRAIN_PYTHON="${TRAIN_PYTHON:-python3}"
-export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+"${TRAIN_PYTHON}" -m harborrl.backends.slime_v032.placement "${TRAIN_ARGS[@]}"
 ENTRY=("${SLIME_DIR}/train.py")
-if [[ "${HARBORRL_PROFILING_MODE:-off}" != "off" ]]; then
+if [[ "${HARBORRL_PROFILING_MODE:-off}" != "off" || "${HARBORRL_FINAL_POOL_READBACK:-0}" == 1 || "${HARBORRL_STRICT_UPDATE_CHECK:-0}" == 1 ]]; then
   ENTRY=(-m harborrl.platform.profile_train)
 elif [[ "${HARBORRL_CONSISTENCY_MODE:-off}" != "off" ]]; then
   ENTRY=(-m harborrl.consistency.train)
-elif [[ -n "${HARBORRL_HUB_ENV_FILE:-}" || -n "${HARBORRL_HUB_URL:-}" ]]; then
+elif [[ "${NUM_NODES}" != 1 || -n "${HARBORRL_HUB_ENV_FILE:-}" || -n "${HARBORRL_HUB_URL:-}" ]]; then
   ENTRY=(-m harborrl.platform.hub_train)
 fi
 GUARD_ARGS=(

@@ -17,6 +17,10 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -e '.[dev]'
       - run: ruff check .
+      - name: Verify native task with deterministic policy and real lookup
+        run: bash examples/native/cpu_contract_smoke.sh
+      - name: Verify synthetic training export contract
+        run: python -m examples.native.export_contract
       - run: pytest -q
       - run: bash scripts/audit_public_tree.sh
       - name: Audit pull request document history

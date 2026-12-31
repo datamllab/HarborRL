@@ -20,8 +20,30 @@
 
 ---
 
+HarborRL 让你接入自己的任务，切换 rollout 的运行位置，并从独立的 Python 程序读取经过验证的轨迹批次。
+
+## 在 CPU 上回放外部任务
+
+完成[安装](#安装)后，在仓库根目录的 POSIX shell 中运行以下命令。它会把 [orders](examples/native/tasks/orders) 复制到仓库外，回放一次只读查表，再用新进程打开批次包。
+
+```bash
+work="$(mktemp -d)" || exit 1
+cp -R examples/native/tasks/orders "$work/orders"
+uv run harborrl run "$work/orders" --replay --output "$work/bundle"
+uv run harborrl bundle verify "$work/bundle" --allow-synthetic
+uv run python - "$work/bundle" <<'PY'
+import sys
+from harborrl.export.bundle import read_bundle
+batch, _ = read_bundle(sys.argv[1], allow_synthetic=True)
+print(batch.schema_version, [t.reward for t in batch.groups[0].trajectories])
+PY
+```
+
+`CONTRACT_READY` 仅代表合成证据通过契约检查。回放不会执行任务脚本、调用模型或启动训练。下一步见[任务锁、部署选项和独立适配器](docs/zh/deployment.md#portable-tasks)。
+
 ## News
 
+- **2026-12-31** 确定 V2 稳定基线：多机 GPU 拓扑校验、严格更新证据、受控同步 rollout 供给、详细 rollout 活动 profiling。
 - **2026-12-10** 增加详细profiling定位等待时间。原生 claude rollout 不记录金额，避免查询超时。
 - **2026-12-07** 新增[持续 profiling 能力](docs/profiling-completeness.md)：训练与 rollout 全链路结构化事件、实时 per-rollout 汇总、资源采样，以及可选的 PyTorch/SGLang trace 与内存快照，可通过训练配置直接开启。
 - **2026-11-24** 打通 [Hub 训练闭环](docs/deployment.md#hub-training-with-remote-workers)，支持远程 Docker 与 OpenSandbox worker、轨迹完整性校验，并通过真实 GPU 训练链路验证。
@@ -39,12 +61,11 @@
 
 HarborRL 是一个轻量级框架，用于在可验证、可沙箱隔离的任务上训练会使用工具的智能体。它把模型服务、轨迹生成、工具执行、验证器奖励和策略更新组成一条可复现流水线。
 
-HarborRL 支持 **Models × Algorithms × Tasks × Harnesses (MATH)** 的灵活组合：
+HarborRL 按 **Models × Algorithms × Tasks × Harnesses (MATH)** 四个维度组织训练。Harbor 生态涵盖 **200+** 个任务和 **40+** 个 harness，这些数字不代表所有训练组合都已验证。
 
-- **Models：**使用 Qwen 和 GLM 作为基础模型进行 RL 训练。
-- **Algorithms：**支持 GRPO 和 DAPO 等 RL 训练算法。
-- **Tasks：**在隔离 worker 中对 **200+** 个 Harbor 格式任务进行 RL 训练，包括 Terminal-Bench、SWE-Bench、Deep-SWE 等。
-- **Harnesses：**支持 **40+** 个 harness 框架进行 RL 训练，包括 Claude Code、Codex、LangGraph、SWE-agent 等。
+- [原生注册表](harborrl/math_registry.py)目前包含 Qwen（`qwen`）、GRPO（`grpo`）、任务提供方 `native_harbor` 和 `harbor_jsonl`，以及 Claude Code（`claude_code`）。
+- 原生 GRPO 每个 rollout batch 更新一次，包含 `sampling.groups_per_batch × sampling.group_size` 条轨迹。同一轨迹的所有轮次共用一个 Slime rollout ID。损失先对每条轨迹的响应 token 求平均，再对组内轨迹求平均，最后对批内各组求平均。
+- 数学任务使用独立的 [`text_math` 配置](examples/math/train.yaml)。示例默认使用 GRPO，切换到 DAPO 或 OPD 需补充对应的算法配置。
 
 ## 快速开始
 
@@ -73,7 +94,28 @@ uv run harborrl --help
 uv run pytest
 ```
 
-预期结果：uv 直接执行已安装的入口和测试，不需要手动激活虚拟环境。`train` 支持命令组合或 YAML 文件；`doctor` 用于校验 YAML 部署。
+`uv run` 可直接执行已安装的入口，无需手动激活虚拟环境。可选依赖 `prm` 与 `distill` 或 `sandbox` 需要分环境安装。
+
+### 在 CPU 上体验数学任务
+
+在 Linux 源码根目录运行以下命令，依次导入[两道题](examples/math/questions.jsonl)、检查[样例回答](examples/math/reward_trials.jsonl)的奖励、预览训练计划。全程无需模型权重或 GPU。
+
+```bash
+work="$(mktemp -d)" || exit 1
+DATA="$work/data"
+uv run harborrl data import examples/math/questions.jsonl --output "$DATA" \
+  --source "HarborRL arithmetic demo" --license MIT --verifier exact_rational_v1
+uv run harborrl reward test --dataset "$DATA" --samples examples/math/reward_trials.jsonl
+uv run harborrl train examples/math/train.yaml --set "tasks.path=$DATA/tasks.jsonl" --dry-run
+```
+
+第一题 `2 + 6 = 8` 中，`7`、`6`、`5` 各得 −1 分，无法解析的 `?` 得 0 分。全组无人答对，但 `?` 的得分比组内平均分高 0.75，因而获得正优势并触发告警。可对照第二题 `9 − 4` 中一对一错的回答。`--dry-run` 仅检查配置并打印训练计划，不执行真实训练或权重更新。
+
+- 导入时须指定尚不存在的输出目录、数据来源 `--source` 和许可证 `--license`，导入后生成 `tasks.jsonl` 和 `manifest.json`。自动识别题目列 `question` 或 `prompt`、答案列 `answer` 或 `reference`。列名不同或有歧义时，用 `--prompt-column` 和 `--answer-column` 指定。
+- 默认支持 JSONL 和 JSON 数组。选装 `pyarrow` 后可读取本地 Hugging Face `save_to_disk` 目录和 Parquet 文件。输入总量和生成的 `tasks.jsonl` 各限 16 MiB，每道题的提示最多 8192 个字符。
+- `reward test --reward-fn MODULE:FUNCTION` 会执行本地 Python 代码，只应使用受信任的函数。自定义奖励仅用于诊断，不改变训练奖励。
+
+### 原生训练栈
 
 如需原生训练，请把固定版本的 native 训练栈安装到可写位置：
 
@@ -84,23 +126,23 @@ bash scripts/bootstrap_backends.sh "$BACKEND_DIR"
 
 ### 训练
 
-完成安装后，从两种配置方式中选择一种：
+先准备原生训练 YAML，将 `CONFIG` 设为其路径。四维简写用于覆盖已有配置。省略 `--config` 时，当前目录必须有 `config.yaml`。
 
 ```bash
-# 直接组合四个训练维度。
-uv run harborrl train -model qwen3-8B -harness claude-code -task terminal-bench -alg grpo
+# 覆盖四个训练维度。锁定的任务目录中须有 terminal-bench 这个 ID。
+uv run harborrl train --config "$CONFIG" -model qwen3-8B -harness claude-code -task terminal-bench -alg grpo
 
 # 加载完整且可复现的训练配置。
 uv run harborrl train "$CONFIG"
 ```
 
-如需让 YAML 启动过程自动感知并引导后端，请使用：
+用下列命令离线预览。去掉 `--dry-run` 可能会安装缺失的后端并启动训练，请先取得授权。
 
 ```bash
-bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR"
+bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR" --dry-run
 ```
 
-命令方式是基于当前目录 `config.yaml`（或通过 `--config` 选择的文件）的简写形式，用于选择四个训练维度。YAML 方式是完整的启动定义，还会固定 checkpoint、worker、serving 设置、GPU 拓扑、采样限制和输出位置。可以从[示例配置](examples/native/train_qwen_native.yaml)开始，并把站点专属文件保存在仓库外。
+YAML 文件还会固定 checkpoint、worker、serving 设置、GPU 拓扑、采样限制和输出位置。可以从[示例配置](examples/native/train_qwen_native.yaml)开始，并把站点专属文件保存在仓库外。
 
 ## 操作演示
 
@@ -111,7 +153,8 @@ bash scripts/launch_native.sh --config "$CONFIG" --backends "$BACKEND_DIR"
 完成[安装](#安装)后运行：
 
 ```bash
-uv run harborrl hello --out-dir demo/hello
+work="$(mktemp -d)" || exit 1
+uv run harborrl hello --out-dir "$work/hello"
 ```
 
 ![HarborRL CLI 演示：运行 Hello World、查看奖励 0 和 1，并列出导出文件](assets/demos/harborrl-cli-zh.gif)

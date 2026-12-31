@@ -12,9 +12,13 @@ import math
 import os
 import time
 from pathlib import Path
+from typing import NamedTuple
 
+from harborrl.backends.slime_v032 import dynamic_sampling
+from harborrl.backends.slime_v032.scheduling import trajectory_ids, validate_native_schedule
 from harborrl.backends.slime_v032.versions import lock_policy_version
 from harborrl.export.native import export_training_batch
+from harborrl.platform.ray_cluster import router_endpoint
 from harborrl.rollout.runtime import (
     RolloutRuntimeConfig,
     cancel_and_wait,
@@ -26,7 +30,7 @@ from harborrl.rollout.runtime import (
     runtime,
     task_entry,
 )
-from harborrl.trajectories.native import canonical_sampling
+from harborrl.trajectories.native import Identity, canonical_sampling
 from harborrl.profiling import Span, emit_event, profiled
 from harborrl.profiling.inference import attach_sample
 
@@ -46,7 +50,7 @@ def sampling_params(args):
 
 def runtime_config_from_args(args):
     """Map Slime runtime args onto the extracted rollout core config."""
-    endpoint = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    endpoint = router_endpoint(args)
     engine_count = int(args.rollout_num_gpus) // int(args.rollout_num_gpus_per_engine)
     limit = max(1, int(args.sglang_server_concurrency) * engine_count)
     return RolloutRuntimeConfig.from_environment(
@@ -59,6 +63,13 @@ def slime_tokenizer_loader(args):
     from slime.utils.processing_utils import load_tokenizer
 
     return lambda: load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
+
+
+async def _embedded_runtime(config, args):
+    instance = await runtime(config, tokenizer_loader=slime_tokenizer_loader(args))
+    if getattr(args, 'harborrl_ray_hosts', None):
+        instance.backend.engine_hosts = args.harborrl_ray_hosts
+    return instance
 
 
 def group_index_of(group):
@@ -105,7 +116,7 @@ async def generate_group(args, group, sampling_params_, rollout_id, evaluation=F
         "stop": stop,
     }))
     config = runtime_config_from_args(args)
-    runtime_ = await runtime(config, tokenizer_loader=slime_tokenizer_loader(args))
+    runtime_ = await _embedded_runtime(config, args)
     from harborrl.rollout.generations import ACTIVE_GENERATION
     context = ACTIVE_GENERATION.get()
     if context is None:
@@ -151,7 +162,7 @@ async def prepare_service_policy(args):
     client = RolloutServiceClient(
         os.environ["HARBORRL_ROLLOUT_SERVICE_URL"], os.environ["RUN_ID"],
         token)
-    router = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    router = router_endpoint(args)
     # Policy lifecycle (§7): the GPU job publishes its serving endpoint, then
     # the manager admits the version the complete pool actually serves. The
     # manager never opens a version some engine has not reached yet.
@@ -242,17 +253,42 @@ def hub_rollout_enabled():
             return False
     return False
 
-async def run_hub_groups(args, groups, rollout_id):
-    """Dispatch every (group, slot) to the hub; workers execute full trials."""
-    from harborrl.backends.slime_v032.hub_rollout_client import (
-        HubRolloutError, client_from_environment, hub_attempt_request,
-        load_attempt_ir,
-    )
-    from harborrl.backends.slime_v032.rollout_service_client import (
-        fetch_pool_states, service_group_request,
-    )
 
-    client = client_from_environment()
+async def hub_policy_version(args, expected=None):
+    """Admit a fresh pool once, then verify it without replacing the lock."""
+    from harborrl.backends.slime_v032.rollout_service_client import fetch_pool_states
+    from harborrl.platform.policy_pool import publish_pool, validate_pool
+
+    router = router_endpoint(args)
+    members = getattr(args, 'harborrl_ray_hosts', None)
+    states = await asyncio.to_thread(fetch_pool_states, router, **({'members': members} if members else {}))
+    if expected is None:
+        published = await asyncio.to_thread(publish_pool, states)
+        locked = lock_policy_version(args)
+        if published is not None and published != locked:
+            raise ValueError('Hub policy changed while locking the serving pool')
+        return locked
+    validate_pool(states, expected)
+    if lock_policy_version(args) != expected:
+        raise ValueError('Hub policy lock changed during rollout')
+    return expected
+
+
+class HubDispatchConfig(NamedTuple):
+    options: dict
+    sandbox: dict | None
+    timeout: float
+
+    def sampling(self, args):
+        # The Hub gateway enforces its own output limit and fixed profile.
+        return dict(sampling_params(args), max_new_tokens=self.options['max_output_tokens'],
+                    temperature=1.0, top_p=1.0, top_k=-1)
+
+
+def hub_dispatch_config(args=None):
+    """Resolve worker settings once for a journaled Hub rollout."""
+    from harborrl.backends.slime_v032.hub_rollout_client import HubRolloutError
+
     import json as _json
     _extra = {}
     _env_file = os.environ.get(
@@ -266,7 +302,13 @@ async def run_hub_groups(args, groups, rollout_id):
     def _hub_setting(name, default=None):
         return os.environ.get(name) or _extra.get(name) or default
 
-    serving_endpoint = _hub_setting("HARBORRL_HUB_SERVING_ENDPOINT")
+    if getattr(args, 'actor_num_nodes', 1) == 4 or getattr(args, 'harborrl_ray_hosts', None):
+        try:
+            serving_endpoint = router_endpoint(args)
+        except (AttributeError, ValueError):
+            raise HubRolloutError('invalid serving router for this allocation') from None
+    else:
+        serving_endpoint = _hub_setting("HARBORRL_HUB_SERVING_ENDPOINT")
     hf_ckpt = _hub_setting("HARBORRL_HUB_HF_CKPT")
     if not serving_endpoint or not hf_ckpt:
         raise HubRolloutError(
@@ -280,39 +322,70 @@ async def run_hub_groups(args, groups, rollout_id):
     if sandbox is not None and not isinstance(sandbox, dict):
         raise HubRolloutError("HARBORRL_NATIVE_SANDBOX must be an object or null")
     audited_raw_logprobs = _hub_setting("HARBORRL_NATIVE_AUDITED_LOGPROBS", "0") == "1"
-    deadline = time.monotonic() + float(
-        _hub_setting("HARBORRL_HUB_ROLLOUT_TIMEOUT_S", "3600"))
+    timeout = float(_hub_setting('HARBORRL_HUB_ROLLOUT_TIMEOUT_S', '3600'))
+    options = dict(serving_endpoint=serving_endpoint, hf_ckpt=hf_ckpt,
+                   tokenizer_digest=tokenizer_digest, template_digest=template_digest,
+                   model_tag=model_tag, max_output_tokens=max_output_tokens,
+                   max_context=max_context, audited_raw_logprobs=audited_raw_logprobs)
+    return HubDispatchConfig(options, sandbox, timeout)
+
+
+async def run_hub_groups(args, groups, rollout_id, *, expected_version=None, config=None):
+    """Dispatch every (group, slot) to the hub; workers execute full trials."""
+    from harborrl.backends.slime_v032.hub_rollout_client import (
+        HubRolloutError, client_from_environment, hub_attempt_request,
+        load_attempt_ir,
+    )
+    from harborrl.backends.slime_v032.rollout_service_client import service_group_request
+
+    client = client_from_environment()
+    config = config or hub_dispatch_config(args)
+    options, sandbox, timeout = config
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise HubRolloutError('HARBORRL_HUB_ROLLOUT_TIMEOUT_S must be finite and positive')
+    deadline = time.monotonic() + timeout
     # Service mode has the manager announce/activate the serving pool and
     # publish the locked record; hub mode inlines it: read what the local
     # rollout engine actually serves and lock that version into the run dir.
     run_dir = os.environ.get("RUN_DIR")
     if not run_dir:
         raise HubRolloutError("hub rollout requires RUN_DIR")
-    # The trainer updates serving weights between rollouts. Re-admit the pool
-    # each time; reusing the first file would dispatch every later batch stale.
-    from harborrl.platform.policy_pool import publish_pool
-    router = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-    states = await asyncio.to_thread(fetch_pool_states, router)
-    await asyncio.to_thread(publish_pool, states)
-    policy_version = lock_policy_version(args)
+    policy_version = await hub_policy_version(args, expected_version)
 
-    params = sampling_params(args)
-    submitted = []  # (group, slot_id, task_id, request)
+    params = config.sampling(args) if expected_version is not None else sampling_params(args)
+    prepare = getattr(client, 'prepare_dispatch', None)
+    batch_size = await asyncio.to_thread(prepare, deadline) if prepare and groups else 1
+    submitted = []
+    pending_ids = set()
+    chunk = []
+
+    async def submit_chunk():
+        if time.monotonic() >= deadline:
+            raise HubRolloutError('hub rollout deadline reached during submission')
+        if batch_size == 1:
+            ids = [await asyncio.to_thread(client.submit_attempt, chunk[0][1])]
+        else:
+            ids = await asyncio.to_thread(client.submit_batch, [request for _, request in chunk])
+        for (group_tasks, request), task_id in zip(chunk, ids, strict=True):
+            if task_id in pending_ids:
+                raise HubRolloutError('duplicate task in Hub rollout')
+            pending_ids.add(task_id)
+            group_tasks.append((request['slot_id'], task_id, request))
+        chunk.clear()
+
     for group in groups:
         base = service_group_request(group, params, rollout_id, policy_version)
-        for slot in base["slots"]:
-            request_ = hub_attempt_request(
-                base, slot, serving_endpoint=serving_endpoint, hf_ckpt=hf_ckpt,
-                tokenizer_digest=tokenizer_digest, template_digest=template_digest,
-                model_tag=model_tag, max_output_tokens=max_output_tokens,
-                max_context=max_context, task_path=base["task"]["path"],
-                audited_raw_logprobs=audited_raw_logprobs)
+        group_tasks = []
+        submitted.append((group, group_tasks))
+        for slot in base['slots']:
+            request_ = hub_attempt_request(base, slot, task_path=base['task']['path'], **options)
             if sandbox is not None:
-                request_["sandbox"] = sandbox
-            task_id = await asyncio.to_thread(client.submit_attempt, request_)
-            submitted.append((group, slot["slot_id"], task_id, request_))
-
-    pending_ids = {task_id for _, _, task_id, _ in submitted}
+                request_['sandbox'] = sandbox
+            chunk.append((group_tasks, request_))
+            if len(chunk) == batch_size:
+                await submit_chunk()
+    if chunk:
+        await submit_chunk()
     completed = {}
     while pending_ids:
         if time.monotonic() > deadline:
@@ -320,28 +393,36 @@ async def run_hub_groups(args, groups, rollout_id):
                 f"hub rollout deadline reached with {len(pending_ids)} tasks pending")
         response = await asyncio.to_thread(client.task_status, list(pending_ids))
         statuses = response.get("tasks", {})
+        if set(statuses) != pending_ids:
+            raise HubRolloutError('Hub status response does not match pending tasks')
         for task_id, state in statuses.items():
             status = state.get("status")
             if status == "completed":
                 completed[task_id] = state.get("result")
                 pending_ids.discard(task_id)
-            elif status in ("failed", "unknown"):
+            elif status in ("failed", "unknown", "cancelled"):
                 raise HubRolloutError(
                     f"hub task {task_id} {status}: {state.get('error', '')}")
-        if pending_ids:
-            await asyncio.sleep(client.poll_interval)
+        if pending_ids and not response.get('long_poll'):
+            await asyncio.sleep(min(client.poll_interval, max(0, deadline - time.monotonic())))
 
     ir_groups = []
-    for group in groups:
-        group_tasks = [(slot_id, task_id, request_)
-                       for g, slot_id, task_id, request_ in submitted if g is group]
+    for group, group_tasks in submitted:
         group_tasks.sort(key=lambda item: int(item[0]))
         trajectories = []
         for slot_id, task_id, request_ in group_tasks:
             ir = load_attempt_ir(
                 task_id, completed[task_id],
                 expected_policy_version=policy_version,
-                expected_task_digest=request_.get("task_digest") or None)
+                expected_task_digest=request_.get("task_digest") or None,
+                expected_reward_digest=digest(request_['reward_profile']))
+            if expected_version is not None:
+                identity = ir['identity']
+                if (identity['run_id'] != client.run_id
+                        or identity['sampling_digest'] != digest(params)
+                        or identity['trajectory_id'] != request_['trajectory_id']
+                        or identity['attempt_id'] != f'{task_id}-{slot_id}'):
+                    raise HubRolloutError('Hub result does not belong to the dispatched attempt')
             trajectories.append(ir)
         bind_group_samples(group, trajectories)
         ir_groups.append(trajectories)
@@ -421,13 +502,20 @@ def to_slime_samples(batch, ir_groups=None, *, sample_factory=None):
             ir["identity"]["trajectory_id"]: ir
             for ir in (trajectories or [])
         }
+        if (len(by_id) != group.group_size or len(trajectories) != group.group_size
+                or any(unit.trajectory_id not in by_id for unit in group.trajectories)
+                or any(Identity(**ir["identity"]).group_key != group.group_key for ir in trajectories)):
+            raise ValueError("Slime turn samples require native IR metadata")
+        ids = trajectory_ids(group.trajectories[0].rollout_id, trajectories)
         group_samples = []
-        for unit in group.trajectories:
+        for unit in sorted(group.trajectories, key=lambda unit: ids[unit.trajectory_id]):
+            ir = by_id[unit.trajectory_id]
+            turns = ir.get("policy_turns", ir.get("turns", []))
             for span in unit.turns:
                 group_samples.append(sample_factory(
                     group_index=group_index,
                     index=index,
-                    rollout_id=unit.rollout_id,
+                    rollout_id=ids[unit.trajectory_id],
                     tokens=list(span.tokens),
                     response_length=span.response_length,
                     response="native Harbor trial",
@@ -436,19 +524,15 @@ def to_slime_samples(batch, ir_groups=None, *, sample_factory=None):
                     rollout_log_probs=list(span.old_logprobs),
                     weight_versions=[span.policy_version],
                     metadata={
-                        "native_ir": by_id.get(unit.trajectory_id),
+                        "native_ir": ir,
+                        "native_group_rollout_id": unit.rollout_id,
                         "native_turn": span.turn_index,
                     },
                 ))
                 index += 1
-                ir = by_id.get(unit.trajectory_id)
-                if ir:
-                    turns = ir.get("policy_turns", ir.get("turns", []))
-                    if span.turn_index < len(turns):
-                        attach_sample(group_samples[-1], turns[span.turn_index].get("profile_metrics"))
+                if span.turn_index < len(turns):
+                    attach_sample(group_samples[-1], turns[span.turn_index].get("profile_metrics"))
         output.append(group_samples)
-    if any(sample.metadata.get("native_ir") is None for group in output for sample in group):
-        raise ValueError("Slime turn samples require native IR metadata")
     return output
 
 
@@ -460,6 +544,7 @@ def collect_metrics(batch, *, policy_version=None):
     ]
     metrics = {
         "native_group_count": float(len(batch.groups)),
+        "native_varying_group_count": float(sum(len({u.reward for u in g.trajectories}) > 1 for g in batch.groups)),
         "native_trajectory_count": float(len(rewards)),
         "native_response_tokens": float(sum(unit.token_count for group in batch.groups for unit in group.trajectories)),
         "native_turn_count": float(sum(
@@ -497,6 +582,58 @@ def generate_rollout(
         raise ValueError("native rollout requires a positive rollout batch size")
     if type(expected_size) is not int or expected_size < 2:
         raise ValueError("native rollout requires a complete group size")
+    validate_native_schedule(args, batch_size, expected_size)
+
+    def finalize(irs, version, extra_metrics=None):
+        with Span("rollout.export"):
+            batch = export_training_batch(
+                irs, group_size=expected_size, rollout_id_base=rollout_id * batch_size)
+        from harborrl.backends.slime_v032.update_observer import record_batch
+        record_batch(args, rollout_id, batch)
+        metrics = collect_metrics(batch, policy_version=version)
+        metrics.update(extra_metrics or {})
+        emit_event("rollout.metrics", attributes=metrics)
+        factory = output_factory
+        if factory is None:
+            from slime.rollout.base_types import RolloutFnTrainOutput
+            factory = RolloutFnTrainOutput
+        return factory(samples=to_slime_samples(batch, irs, sample_factory=sample_factory), metrics=metrics)
+
+    budget = dynamic_sampling.extra_groups(args)
+    if budget:
+        async def dynamic_rollout():
+            dispatch = runner
+            if dispatch is None:
+                if os.environ.get('HARBORRL_ROLLOUT_SERVICE_URL') or not hub_rollout_enabled():
+                    raise ValueError('native dynamic sampling requires Hub dispatch')
+                config = hub_dispatch_config(args)
+                sampling = config.sampling(args)
+                version = await hub_policy_version(args)
+
+                async def dispatch(args_, wave, locked):
+                    from harborrl.trajectories.native import RewardProfile
+
+                    # Only dynamic selection requires the default Hub reward lock.
+                    default_reward = RewardProfile().digest
+                    if any(RewardProfile(**task_entry(group[0])['reward_profile']).digest != default_reward
+                           for group in wave):
+                        raise ValueError('dynamic Hub rollout only supports the native default reward profile')
+                    return await run_hub_groups(args_, wave, rollout_id, expected_version=locked, config=config)
+            else:
+                sampling = sampling_params(args)
+                version = lock_policy_version(args)
+
+            async def confirm(locked):
+                if runner is None:
+                    await hub_policy_version(args, locked)
+
+            return await dynamic_sampling.generate(
+                args, rollout_id, data_source, budget, sampling, version,
+                dispatch, confirm, finalize)
+
+        with Span('rollout.generation'):
+            return run_embedded(dynamic_rollout())
+
     with Span("rollout.data_fetch"):
         groups = [list(group) for group in data_source.get_samples(batch_size)]
     if len(groups) != batch_size:
@@ -506,7 +643,11 @@ def generate_rollout(
     if runner is None:
         async def runner(args_, groups_, policy_version):
             return await run_native_groups(args_, groups_, policy_version, rollout_id)
-        if os.environ.get('HARBORRL_NATIVE_SANDBOX', 'null') != 'null':
+        service = os.environ.get('HARBORRL_ROLLOUT_SERVICE_URL')
+        hub = hub_dispatch_config(args) if not service and hub_rollout_enabled() else None
+        sandbox_enabled = (hub.sandbox is not None if hub else
+                           os.environ.get('HARBORRL_NATIVE_SANDBOX', 'null') != 'null')
+        if sandbox_enabled:
             native_runner = runner
 
             async def runner(args_, groups_, policy_version):
@@ -517,16 +658,19 @@ def generate_rollout(
                     GenerationPolicy,
                 )
 
-                if os.environ.get('HARBORRL_ROLLOUT_SERVICE_URL'):
+                if service:
                     _, version = await prepare_service_policy(args_)
+                elif hub:
+                    version = await hub_policy_version(args_)
                 else:
                     config = runtime_config_from_args(args_)
-                    runtime_ = await runtime(config, tokenizer_loader=slime_tokenizer_loader(args_))
+                    runtime_ = await _embedded_runtime(config, args_)
                     version = current_policy_version(runtime_)
                 policy = GenerationPolicy(**json.loads(
                     os.environ.get('HARBORRL_NATIVE_GENERATION_POLICY', '{}')))
                 journal = GenerationJournal(os.environ['RUN_DIR'], policy)
-                inputs = {'sampling': sampling_params(args_), 'groups': [
+                sampling = hub.sampling(args_) if hub else sampling_params(args_)
+                inputs = {'sampling': sampling, 'groups': [
                     {'group_index': group_index_of(group), 'tasks': [task_entry(sample) for sample in group],
                      'slots': [str(index) for index in range(len(group))]} for group in groups_]}
 
@@ -538,11 +682,15 @@ def generate_rollout(
                             sample.response = None
 
                 async def run(generation):
+                    if hub:
+                        return await run_hub_groups(args_, groups_, rollout_id, expected_version=version, config=hub)
                     return await native_runner(args_, groups_, version)
 
-                def validate(irs):
+                async def validate(irs):
                     export_training_batch(irs, group_size=expected_size,
                                           rollout_id_base=rollout_id * batch_size)
+                    if hub:
+                        await hub_policy_version(args_, version)
 
                 return await journal.execute(rollout_id, inputs, version, run,
                                              discard=discard, validate=validate)
@@ -551,14 +699,4 @@ def generate_rollout(
     with Span("rollout.policy_lock"):
         policy_version = lock_policy_version(args)
         assert_locked_policy_versions(ir_groups, policy_version)
-    with Span("rollout.export"):
-        batch = export_training_batch(
-            ir_groups, group_size=expected_size, rollout_id_base=rollout_id * batch_size)
-    emit_event("rollout.metrics", attributes=collect_metrics(batch, policy_version=policy_version))
-    if output_factory is None:
-        from slime.rollout.base_types import RolloutFnTrainOutput
-        output_factory = RolloutFnTrainOutput
-    return output_factory(
-        samples=to_slime_samples(batch, ir_groups, sample_factory=sample_factory),
-        metrics=collect_metrics(batch, policy_version=policy_version),
-    )
+    return finalize(ir_groups, policy_version)

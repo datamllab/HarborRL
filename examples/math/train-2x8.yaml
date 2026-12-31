@@ -1,0 +1,34 @@
+# Offline preview: harborrl train examples/math/train-2x8.yaml --dry-run
+# Live training needs one driver on an existing, job-isolated GPU Ray head.
+schema_version: 2
+execution:
+  backend: text_math
+algorithm:
+  name: grpo
+tasks:
+  path: tasks.jsonl
+model:
+  checkpoint: /models/Qwen3-8B
+  reference: /models/Qwen3-8B_torch_dist
+  args_file: qwen3-8B
+training:
+  num_rollout: 3
+  learning_rate: 0.000001
+  save_interval: 1
+sampling:
+  group_size: 4
+  groups_per_batch: 8
+  max_attempts: 1
+  max_tokens: 1024
+  max_context: 2048
+deployment:
+  layout: colocate
+  num_nodes: 2
+  gpus_per_node: 8
+  num_gpus: 16
+  actor_gpus: 16
+  rollout_gpus: 16
+  actor_tensor_parallel_size: 4
+  rollout_gpus_per_engine: 4
+output:
+  root: /runs/math

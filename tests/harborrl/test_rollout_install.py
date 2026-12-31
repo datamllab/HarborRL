@@ -20,7 +20,7 @@ from harborrl.rollout.harbor_job.sandbox_config import validate_sandbox
 DATA = b'unchanged\x00\xff\r\n'
 SHA = hashlib.sha256(DATA).hexdigest()
 IMAGE = dict(mode='image_binary', version='1.2.3', binary='/opt/agents/claude', sha256=SHA)
-PLATFORM = dict(system='Linux', machine='x86_64', libc='glibc 2.31', home='/home/test')
+PLATFORM = dict(system='Linux', machine='x86_64', libc='glibc 2.31', home='/tmp/harbor-test-home')
 
 
 def config(root, lock, **extra):
@@ -65,7 +65,7 @@ def test_real_installer_round_trips_and_receipts(tmp_path, monkeypatch, mode, ca
         if mode == 'batched':
             lock['batch_install'] = True
     instance.installation, instance.logs_dir = config(tmp_path, lock)['installation'], tmp_path / 'logs'
-    receipt = dict(mode=lock['mode'], version='1.2.3', target='/home/test/.local/bin/claude', sha256=SHA, platform=PLATFORM)
+    receipt = dict(mode=lock['mode'], version='1.2.3', target='/tmp/harbor-test-home/.local/bin/claude', sha256=SHA, platform=PLATFORM)
     records = []
 
     async def execute(command):
@@ -82,7 +82,7 @@ def test_real_installer_round_trips_and_receipts(tmp_path, monkeypatch, mode, ca
         return NS(return_code=0, stdout=out)
 
     async def upload(source, target):
-        assert source.read_bytes() == DATA and target.startswith('/home/test/.local/bin/')
+        assert source.read_bytes() == DATA and target.startswith('/tmp/harbor-test-home/.local/bin/')
         records.append('upload')
 
     env = NS(exec=execute, upload_file=upload)
